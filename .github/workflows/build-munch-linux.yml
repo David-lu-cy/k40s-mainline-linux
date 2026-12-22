@@ -1,0 +1,203 @@
+name: Build Redmi K40S (munch) Mainline Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      ui_profile:
+        description: "Rootfs 环境类型 (server=轻量终端版, phosh=手机触屏桌面, xfce4=传统桌面)"
+        required: true
+        default: "server"
+        type: choice
+        options:
+          - server
+          - phosh
+          - xfce4
+      suite:
+        description: "发行版基底 (推荐 trixie: 原生含高通 pd-mapper/rmtfs/tqftpserv 与新版 Turnip 驱动)"
+        required: true
+        default: "trixie"
+        type: choice
+        options:
+          - trixie
+          - noble
+      build_rootfs:
+        description: "是否同时构建 Rootfs 镜像 (取消勾选可仅快速编译内核与 boot/vendor_boot)"
+        required: true
+        default: true
+        type: boolean
+      kernel_git_url:
+        description: "可选：自定义 SM8250 主线内核 Git 仓库地址 (留空则自动拉取社区实测分支)"
+        required: false
+        default: ""
+        type: string
+      kernel_ref:
+        description: "可选：自定义内核分支或 Tag"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Free extra runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cross-compile & packaging toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev libncurses-dev \
+            dwarves ccache git curl patch cpio gzip xz-utils zstd python3 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu device-tree-compiler \
+            mkbootimg android-sdk-libsparse-utils debootstrap e2fsprogs
+
+      - name: Set up QEMU arm64 binfmt for rootfs chroot
+        if: ${{ github.event_name == 'push' || inputs.build_rootfs }}
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: munch-sm8250-ccache-${{ github.ref_name }}
+          restore-keys: |
+            munch-sm8250-ccache-
+
+      - name: Resolve SM8250 mainline kernel & generate munch DTS
+        env:
+          KERNEL_GIT_URL: ${{ inputs.kernel_git_url }}
+          KERNEL_REF: ${{ inputs.kernel_ref }}
+        run: |
+          chmod +x scripts/*.sh
+          ./scripts/resolve_kernel_source.sh build
+          python3 ./scripts/gen_munch_dts.py build/linux
+
+      - name: Cross-compile kernel, modules, and munch DTBs
+        run: |
+          ccache -M 4G
+          ccache -z
+          make -C build/linux -j"$(nproc)" \
+            ARCH=arm64 \
+            CROSS_COMPILE="ccache aarch64-linux-gnu-" \
+            Image.gz modules dtbs
+
+          mkdir -p build/modules build/out
+          make -C build/linux \
+            ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            INSTALL_MOD_PATH="$(pwd)/build/modules" \
+            INSTALL_MOD_STRIP=1 \
+            modules_install
+
+          tar -C build/modules -I 'zstd -T0 -10' -cf build/out/kernel-modules-munch.tar.zst lib
+          ccache -s
+
+      - name: Build USB-rescue ARM64 initramfs & Android v3 boot images
+        run: |
+          ./scripts/build_initramfs.sh build/out
+
+          KERNEL_IMG="build/linux/arch/arm64/boot/Image.gz"
+          DTB_DRM="build/linux/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dtb"
+          DTB_SIMPLEFB="build/linux/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch-simplefb.dtb"
+
+          test -f "$KERNEL_IMG"
+          test -f "$DTB_DRM"
+          test -f "$DTB_SIMPLEFB"
+
+          CMDLINE_SIMPLEFB="console=tty0 earlycon clk_ignore_unused pd_ignore_unused arm64.nopauth rootwait rw"
+          CMDLINE_DRM="console=tty0 earlycon arm64.nopauth rootwait rw"
+
+          # Redmi K40S (munch) uses Android Boot Image Header v3 (boot + vendor_boot)
+          mkbootimg \
+            --header_version 3 \
+            --kernel "$KERNEL_IMG" \
+            --ramdisk build/out/initramfs.cpio.gz \
+            --os_version 14.0.0 \
+            --os_patch_level 2026-01 \
+            -o build/out/boot-munch.img
+
+          mkbootimg \
+            --header_version 3 \
+            --pagesize 4096 \
+            --base 0x00000000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x01000000 \
+            --tags_offset 0x00000100 \
+            --dtb_offset 0x01f00000 \
+            --vendor_ramdisk build/out/empty-ramdisk.cpio.gz \
+            --dtb "$DTB_SIMPLEFB" \
+            --vendor_cmdline "$CMDLINE_SIMPLEFB" \
+            --vendor_boot build/out/vendor_boot-munch-simplefb.img
+
+          mkbootimg \
+            --header_version 3 \
+            --pagesize 4096 \
+            --base 0x00000000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x01000000 \
+            --tags_offset 0x00000100 \
+            --dtb_offset 0x01f00000 \
+            --vendor_ramdisk build/out/empty-ramdisk.cpio.gz \
+            --dtb "$DTB_DRM" \
+            --vendor_cmdline "$CMDLINE_DRM" \
+            --vendor_boot build/out/vendor_boot-munch-drm.img
+
+          # All-in-one Header v2 image for optional 'fastboot boot' RAM test on compatible ABLs
+          mkbootimg \
+            --header_version 2 \
+            --pagesize 4096 \
+            --base 0x00000000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x01000000 \
+            --tags_offset 0x00000100 \
+            --dtb_offset 0x01f00000 \
+            --kernel "$KERNEL_IMG" \
+            --ramdisk build/out/initramfs.cpio.gz \
+            --dtb "$DTB_SIMPLEFB" \
+            --cmdline "$CMDLINE_SIMPLEFB" \
+            -o build/out/fastboot-test-v2-simplefb.img
+
+          # 4KB zeroed DTBO image so Xiaomi ABL does not apply conflicting Android DTBO overlays
+          dd if=/dev/zero of=build/out/empty-dtbo.img bs=4096 count=1
+          rm -f build/out/empty-ramdisk.cpio.gz
+
+      - name: Build ARM64 Linux Rootfs
+        if: ${{ github.event_name == 'push' || inputs.build_rootfs }}
+        run: |
+          SUITE="${{ inputs.suite || 'trixie' }}"
+          UI_PROFILE="${{ inputs.ui_profile || 'server' }}"
+          ./scripts/build_rootfs.sh build/modules build/out "$SUITE" "$UI_PROFILE"
+
+      - name: Generate SHA256 checksums
+        run: |
+          (cd build/out && sha256sum * > SHA256SUMS.txt && ls -lh)
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: k40s-munch-mainline-linux-${{ inputs.suite || 'trixie' }}-${{ inputs.ui_profile || 'server' }}
+          path: build/out/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/out/*
+          generate_release_notes: true
