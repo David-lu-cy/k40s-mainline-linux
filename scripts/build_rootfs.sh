@@ -1,30 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODULES_DIR="${1:?Usage: build_rootfs.sh <modules_staging_dir> <out_dir> [suite] [ui_profile]}"
-OUT_DIR="${2:?Usage: build_rootfs.sh <modules_staging_dir> <out_dir> [suite] [ui_profile]}"
-SUITE="${3:-trixie}"
-UI_PROFILE="${4:-server}"
+MODULES_DIR="${1:?Usage: build_rootfs.sh <modules_dir> <modem_bins_dir> <out_dir> [ui_mode]}"
+MODEM_BINS_DIR="${2:?}"
+OUT_DIR="${3:?}"
+UI_MODE="${4:-dashboard-a}"
+SUITE="trixie"
 
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 MODULES_DIR="$(cd "$MODULES_DIR" && pwd)"
+MODEM_BINS_DIR="$(cd "$MODEM_BINS_DIR" && pwd)"
 
-if [[ "$SUITE" == "noble" ]]; then
-  MIRROR="http://ports.ubuntu.com/ubuntu-ports"
-  COMPONENTS="main,restricted,universe,multiverse"
-else
-  MIRROR="https://deb.debian.org/debian"
-  COMPONENTS="main,contrib,non-free-firmware"
-  if [[ ! -e "/usr/share/debootstrap/scripts/$SUITE" ]]; then
-    sudo ln -sf /usr/share/debootstrap/scripts/sid "/usr/share/debootstrap/scripts/$SUITE"
-  fi
+if [[ ! -e "/usr/share/debootstrap/scripts/$SUITE" ]]; then
+  sudo ln -sf /usr/share/debootstrap/scripts/sid "/usr/share/debootstrap/scripts/$SUITE"
 fi
 
-IMG_SIZE="3G"
-[[ "$UI_PROFILE" != "server" ]] && IMG_SIZE="6G"
+IMG_SIZE="3584M"
+[[ "$UI_MODE" == "headless-server" ]] && IMG_SIZE="2560M"
 
-RAW_IMG="$OUT_DIR/rootfs-munch-${SUITE}-${UI_PROFILE}.img"
+RAW_IMG="$OUT_DIR/munch-rootfs-raw.img"
+SPARSE_IMG="$OUT_DIR/munch-rootfs-userdata.simg"
 MNT="$(mktemp -d)"
 
 cleanup() {
@@ -36,51 +33,66 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> Allocating $IMG_SIZE ext4 image (LABEL=LINUX_ROOT)..."
-rm -f "$RAW_IMG" "${RAW_IMG}.zst"
+echo "==> Allocating $IMG_SIZE 4K-block ext4 rootfs (LABEL=LINUX_ROOT)..."
+rm -f "$RAW_IMG" "$SPARSE_IMG" "${SPARSE_IMG}.zst"
 truncate -s "$IMG_SIZE" "$RAW_IMG"
-mkfs.ext4 -F -L LINUX_ROOT "$RAW_IMG"
+mkfs.ext4 -F -b 4096 -L LINUX_ROOT "$RAW_IMG"
 
 sudo mount -o loop "$RAW_IMG" "$MNT"
 
-echo "==> Running debootstrap ($SUITE / arm64)..."
-sudo debootstrap --arch=arm64 --components="$COMPONENTS" "$SUITE" "$MNT" "$MIRROR"
+echo "==> Running Debian 13 ($SUITE / arm64) debootstrap..."
+sudo debootstrap --arch=arm64 --components=main,contrib,non-free-firmware "$SUITE" "$MNT" https://deb.debian.org/debian
 
-echo "==> Installing kernel modules & creating munch firmware directory..."
-sudo mkdir -p "$MNT/lib/modules" "$MNT/lib/firmware/qcom/sm8250/xiaomi/munch"
+echo "==> Installing kernel modules, SDX55M modem binaries, and dashboard overlay..."
+sudo mkdir -p "$MNT/lib/modules" \
+  "$MNT/lib/firmware/qcom/sm8250/xiaomi/munch" \
+  "$MNT/lib/firmware/qcom/sdx55m" \
+  "$MNT/usr/local/bin" \
+  "$MNT/usr/local/sbin" \
+  "$MNT/etc/munch-dashboard" \
+  "$MNT/boot"
+
 if [[ -d "$MODULES_DIR/lib/modules" ]]; then
   sudo cp -a "$MODULES_DIR"/lib/modules/. "$MNT/lib/modules/"
 fi
+sudo cp -f "$MODEM_BINS_DIR"/* "$MNT/usr/local/sbin/"
+sudo cp -f "$REPO_ROOT/overlay/usr/local/bin/munch-dashboard.py" "$MNT/usr/local/bin/munch-dashboard.py"
+sudo cp -f "$REPO_ROOT/overlay/usr/local/sbin/munch-modem-ctl.sh" "$MNT/usr/local/sbin/munch-modem-ctl.sh"
+sudo chmod 0755 "$MNT/usr/local/bin/munch-dashboard.py" "$MNT/usr/local/sbin/"*
 
-for sub in proc sys dev dev/pts; do
-  sudo mkdir -p "$MNT/$sub"
-done
-sudo mount -t proc proc "$MNT/proc"
-sudo mount -t sysfs sysfs "$MNT/sys"
-sudo mount --bind /dev "$MNT/dev"
-sudo mount --bind /dev/pts "$MNT/dev/pts"
+cat <<'EOF' | sudo tee "$MNT/etc/munch-modem.conf" >/dev/null
+# Pre-configured with China Unicom 5G SA parameters captured on Redmi K40S
+APN="3gnet"
+MTU="1400"
+MUX_ID="8"
+SIM_SLOT="auto"
+EOF
+
+cat <<'EOF' | sudo tee "$MNT/etc/munch-dashboard/custom.json" >/dev/null
+[
+  {"label": "引导与存储", "value": "UEFI + UFS 3.1", "sub": "原生裸分区直挂"},
+  {"label": "蜂窝配置", "value": "中国联通 3gnet", "sub": "IPV4V6 · MTU 1400"}
+]
+EOF
 
 cat <<'EOF' | sudo tee "$MNT/usr/local/sbin/munch-usb-gadget.sh" >/dev/null
 #!/bin/sh
 set -eu
 modprobe libcomposite 2>/dev/null || true
 mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config 2>/dev/null || true
-
 GADGET=/sys/kernel/config/usb_gadget/g1
 UDC="$(ls /sys/class/udc 2>/dev/null | head -n1 || true)"
 [ -z "$UDC" ] && exit 0
-
 if [ ! -d "$GADGET" ]; then
   mkdir -p "$GADGET/strings/0x409" "$GADGET/configs/c.1/strings/0x409" "$GADGET/functions/ncm.usb0"
   echo 0x1d6b > "$GADGET/idVendor"
   echo 0x0104 > "$GADGET/idProduct"
   echo "munch-linux" > "$GADGET/strings/0x409/serialnumber"
   echo "Xiaomi" > "$GADGET/strings/0x409/manufacturer"
-  echo "Redmi K40S Linux" > "$GADGET/strings/0x409/product"
+  echo "Redmi K40S Mainline Server" > "$GADGET/strings/0x409/product"
   echo "USB NCM" > "$GADGET/configs/c.1/strings/0x409/configuration"
   ln -sf "$GADGET/functions/ncm.usb0" "$GADGET/configs/c.1/ncm.usb0"
 fi
-
 CUR_UDC="$(cat "$GADGET/UDC" 2>/dev/null || true)"
 [ -z "$CUR_UDC" ] && echo "$UDC" > "$GADGET/UDC"
 ip link set usb0 up 2>/dev/null || true
@@ -88,9 +100,63 @@ ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
 EOF
 sudo chmod 0755 "$MNT/usr/local/sbin/munch-usb-gadget.sh"
 
+cat <<'EOF' | sudo tee "$MNT/usr/local/sbin/munch-kiosk-launch.sh" >/dev/null
+#!/bin/sh
+set -eu
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+export WLR_LIBINPUT_NO_DEVICES=1
+
+# Wait up to 15s for DRM card and local dashboard HTTP server
+i=0
+while [ "$i" -lt 15 ]; do
+  ls /dev/dri/card* >/dev/null 2>&1 && break
+  i=$((i + 1))
+  sleep 1
+done
+
+if command -v cog >/dev/null 2>&1; then
+  exec cage -s -- cog --platform=wl http://127.0.0.1:8090
+elif command -v chromium >/dev/null 2>&1; then
+  exec cage -s -- chromium --kiosk --noerrdialogs --disable-infobars --ozone-platform=wayland http://127.0.0.1:8090
+fi
+EOF
+sudo chmod 0755 "$MNT/usr/local/sbin/munch-kiosk-launch.sh"
+
+cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-growfs.service" >/dev/null
+[Unit]
+Description=Expand native UFS 3.1 rootfs to full 224.8 GiB userdata partition on first boot
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=local-fs.target
+ConditionPathExists=!/var/lib/munch-growfs.done
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'DEV="$(findmnt -n -o SOURCE /)" && resize2fs "$DEV" && touch /var/lib/munch-growfs.done'
+
+[Install]
+WantedBy=local-fs.target
+EOF
+
+cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-zram.service" >/dev/null
+[Unit]
+Description=Configure 2 GiB ZSTD ZRAM compressed RAM swap
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'modprobe zram && echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true; echo 2G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-usb-gadget.service" >/dev/null
 [Unit]
-Description=Redmi K40S USB NCM Network Gadget (172.16.42.1)
+Description=Redmi K40S USB NCM Rescue & Management Network (172.16.42.1)
 After=systemd-modules-load.service
 Before=NetworkManager.service
 
@@ -103,9 +169,71 @@ ExecStart=/usr/local/sbin/munch-usb-gadget.sh
 WantedBy=multi-user.target
 EOF
 
-echo "==> Configuring system packages, user 'linux', SSH, and Qualcomm services..."
-sudo chroot "$MNT" /bin/bash -euo pipefail -s "$UI_PROFILE" <<'CHROOT_EOF'
-UI_PROFILE="$1"
+cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-dashboard.service" >/dev/null
+[Unit]
+Description=Redmi K40S OLED Metrics & Burn-in Guard Server (:8090)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/munch-dashboard.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-kiosk.service" >/dev/null
+[Unit]
+Description=Redmi K40S Wayland OLED Touch Dashboard Kiosk
+After=systemd-user-sessions.service munch-dashboard.service seatd.service
+Wants=munch-dashboard.service seatd.service
+
+[Service]
+Type=simple
+User=linux
+PAMName=login
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
+ExecStart=/usr/local/sbin/munch-kiosk-launch.sh
+Restart=always
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-modem.service" >/dev/null
+[Unit]
+Description=Redmi K40S Snapdragon X55 (SDX55M) 5G/4G Data & SMS Service (Read-Only EFS)
+After=network.target qrtr-ns.service pd-mapper.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/munch-modem-ctl.sh start
+ExecStop=/usr/local/sbin/munch-modem-ctl.sh stop
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+for sub in proc sys dev dev/pts; do
+  sudo mkdir -p "$MNT/$sub"
+done
+sudo mount -t proc proc "$MNT/proc"
+sudo mount -t sysfs sysfs "$MNT/sys"
+sudo mount --bind /dev "$MNT/dev"
+sudo mount --bind /dev/pts "$MNT/dev/pts"
+
+echo "==> Configuring Debian 13 packages, nftables IPv6 firewall, and lean Wayland kiosk..."
+sudo chroot "$MNT" /bin/bash -euo pipefail -s "$UI_MODE" <<'CHROOT_EOF'
+UI_MODE="$1"
 export DEBIAN_FRONTEND=noninteractive
 
 echo "k40s-linux" > /etc/hostname
@@ -115,41 +243,67 @@ cat > /etc/hosts <<'EOF'
 EOF
 
 cat > /etc/fstab <<'EOF'
-LABEL=LINUX_ROOT  /  ext4  errors=remount-ro,noatime  0  1
+LABEL=LINUX_ROOT  /      ext4  errors=remount-ro,noatime,discard  0  1
+LABEL=MUNCHEFI    /boot  vfat  nofail,noatime                     0  2
 EOF
 
 apt-get update
 apt-get install -y --no-install-recommends \
   systemd-sysv udev dbus sudo openssh-server network-manager dnsmasq-base \
-  iproute2 iputils-ping curl ca-certificates kmod alsa-utils bluez \
-  wireless-regdb parted e2fsprogs zstd nano less htop
+  nftables iproute2 iputils-ping curl ca-certificates kmod wireless-regdb \
+  wpasupplicant iw alsa-utils bluez python3 jq htop btop nano less \
+  parted e2fsprogs dosfstools util-linux zstd
 
-for opt_pkg in protection-domain-mapper rmtfs tqftpserv qrtr-tools alsa-ucm-conf \
-               firmware-qcom-soc firmware-ath11k linux-firmware; do
+for opt_pkg in protection-domain-mapper rmtfs tqftpserv qrtr-tools libqmi-utils \
+               alsa-ucm-conf firmware-qcom-soc firmware-ath11k; do
   if apt-cache show "$opt_pkg" >/dev/null 2>&1; then
     apt-get install -y --no-install-recommends "$opt_pkg" || true
   fi
 done
 
-# Keep rmtfs disabled by default so dual-boot phones never write raw modemst1/modemst2 EFS partitions unintentionally
+# Never let stock rmtfs touch physical EFS partitions; SDX55M uses RAM-backed sdx55-boot
 systemctl disable rmtfs.service 2>/dev/null || true
 
-if [[ "$UI_PROFILE" == "phosh" ]]; then
+if [[ "$UI_MODE" == "dashboard-a" ]]; then
   apt-get install -y --no-install-recommends \
-    phosh phoc squeekboard kgx mesa-vulkan-drivers libgl1-mesa-dri fonts-noto-cjk
-  systemctl enable phosh.service 2>/dev/null || true
-elif [[ "$UI_PROFILE" == "xfce4" ]]; then
-  apt-get install -y --no-install-recommends \
-    xfce4 xfce4-terminal lightdm xserver-xorg-core xserver-xorg-input-libinput \
-    mesa-vulkan-drivers libgl1-mesa-dri fonts-noto-cjk
-  systemctl enable lightdm.service 2>/dev/null || true
+    seatd cage cog libwpebackend-fdo-1.0-1 libgl1-mesa-dri libegl-mesa0 \
+    mesa-vulkan-drivers fonts-noto-cjk
+  systemctl enable seatd.service munch-kiosk.service
 fi
 
 if ! id -u linux >/dev/null 2>&1; then
-  useradd -m -s /bin/bash -G sudo,adm,video,audio,plugdev,netdev linux
+  useradd -m -s /bin/bash -G sudo,adm,video,render,input,audio,plugdev,netdev linux
+  groupadd -f seat && usermod -aG seat linux
 fi
 echo "linux:linux" | chpasswd
 echo "root:linux" | chpasswd
+echo "linux ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-linux-nopasswd
+chmod 0440 /etc/sudoers.d/90-linux-nopasswd
+
+cat > /etc/nftables.conf <<'EOF'
+#!/usr/sbin/nft -f
+flush ruleset
+
+table inet filter {
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iif "lo" accept
+    iifname "usb0" accept
+    ct state established,related accept
+    ip protocol icmp accept
+    ip6 nexthdr ipv6-icmp accept
+    tcp dport 22 accept
+    ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 8090 accept
+    ip6 saddr fe80::/10 tcp dport 8090 accept
+  }
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+  }
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+}
+EOF
 
 mkdir -p /etc/NetworkManager/system-connections
 cat > /etc/NetworkManager/system-connections/usb0-shared.nmconnection <<'EOF'
@@ -169,8 +323,9 @@ EOF
 chmod 0600 /etc/NetworkManager/system-connections/usb0-shared.nmconnection
 
 systemctl enable ssh.service 2>/dev/null || systemctl enable sshd.service 2>/dev/null || true
-systemctl enable NetworkManager.service
-systemctl enable munch-usb-gadget.service
+systemctl enable NetworkManager.service nftables.service
+systemctl enable munch-growfs.service munch-zram.service munch-usb-gadget.service munch-dashboard.service
+# munch-modem.service is pre-installed and ready ('sudo systemctl enable --now munch-modem')
 
 for kver_dir in /lib/modules/*; do
   [[ -d "$kver_dir" ]] && depmod -a "$(basename "$kver_dir")" || true
@@ -183,7 +338,9 @@ CHROOT_EOF
 cleanup
 trap - EXIT
 
-echo "==> Checking & compressing rootfs image..."
+echo "==> Running fsck & converting raw ext4 image to Android Sparse userdata image..."
 e2fsck -fy "$RAW_IMG" || true
-zstd -T0 -10 --rm "$RAW_IMG" -o "${RAW_IMG}.zst"
-echo "==> Rootfs ready: ${RAW_IMG}.zst ($(du -h "${RAW_IMG}.zst" | cut -f1))"
+img2simg "$RAW_IMG" "$SPARSE_IMG" 4096
+rm -f "$RAW_IMG"
+zstd -T0 -10 --rm "$SPARSE_IMG" -o "${SPARSE_IMG}.zst"
+echo "==> Sparse userdata rootfs ready: ${SPARSE_IMG}.zst ($(du -h "${SPARSE_IMG}.zst" | cut -f1))"

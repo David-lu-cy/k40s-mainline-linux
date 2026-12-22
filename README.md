@@ -1,89 +1,63 @@
-# Redmi K40S / POCO F4 (`munch`) 主线 Linux 云端编译套件
+# Redmi K40S / POCO F4 (`munch`) 主线 Linux 7.4 全盘服务器 + OLED 触控仪表盘
 
-基于高通骁龙 870 (`sm8250`) 主线内核与 Debian 13 (`trixie`) / Ubuntu 24.04 (`noble`) ARM64 根文件系统，通过 **GitHub Actions** 全自动编译适用于 **Redmi K40S (`munch`)** 的原生裸机 Linux 镜像。
+专为 **Redmi K40S (`munch`, 骁龙 870 / 256GB UFS 3.1)** 定制的高性能精简主线 Linux 构建工程：
+- **内核**：[`olzhas0986/linux`](https://github.com/olzhas0986/linux) (`munch` 分支 **Linux 7.4** + `munch_defconfig` + **BORE 低延迟调度器** + **MGLRU** + **ZSTD-ZRAM**)，原生驱动 K40S 的 `L11R` 120Hz OLED 屏、Adreno 650 GPU、`FT3658U` 触控、`QCA6390` Wi-Fi 6 + 蓝牙、双 `TFA9874` 扬声器、`bq27z561` 电量计及 `DRM_UDL` DisplayLink 外屏。
+- **零折损裸分区存储架构**：不修改危险的 GPT 分区表，直接将原 `super` 分区 (`4096` 扇区 FAT32) 作为 **EDK2 UEFI + GRUB** `/boot` 引导区，将整块 **`userdata` (224.8 GiB)** 作为 **100% 原生裸 UFS 3.1 `ext4` 根分区 `/`**（无 `/dev/loop0` 回环性能损耗，首次开机 2 秒在线扩容占满全盘）。
+- **极简 OLED 触控防烧屏仪表盘（形态 A）**：摒弃臃肿桌面浏览器，采用 `Cage` + `Cog (WPE WebKit GPU 加速)` + 零依赖 Python 采集守护进程（常驻内存 ~11 MB，端口 `:8090`），默认 **45 秒自动物理熄灭背光 + 触屏/按键秒亮 + 60 秒像素微偏移**。
+- **联通 5G (`SDX55M`) 流量与短信支持**：交叉编译内置 `sdx55-boot` / `sdx55-qmi` / `rmnetctl`（硬件级 `blockdev --setro` 锁死 EFS/NV 只读 + 内存虚拟同步），预置中国联通 `3gnet` (`IPV4V6` + `MTU 1400` + 自动识别 SIM 卡槽 2) 与 `nftables` 公网 IPv6 防火墙。
 
 ---
 
-## 一、三步开始云端编译
+## 一、编译产物说明
 
-1. 在 GitHub 新建一个仓库（公开或私有均可），在本目录执行推送：
+| 产物文件 | 刷入目标分区 | 说明 |
+| :--- | :--- | :--- |
+| `uefi-munch-boot.img` | `boot_a` / `boot_b` | 基于 [`0xSelenicDove/edk2-msm-munch`](https://github.com/0xSelenicDove/edk2-msm-munch) 打包的 Header v3 UEFI 固件 |
+| `munch-efi-super.img.zst` | `super` | 解压后刷入 `super`：含 ARM64 GRUB 菜单、Linux 7.4 `Image`、`sm8250-xiaomi-munch.dtb` 与 USB 救援 Initramfs |
+| `munch-rootfs-userdata.simg.zst` | `userdata` | 解压后刷入 `userdata`：Debian 13 (`trixie`) Android Sparse 全盘镜像（首次启动自动扩满 224.8 GiB） |
+
+---
+
+## 二、全盘刷入步骤（单系统独占整机）
+
+> ⚠️ **刷入前必看**：刷写 `userdata` 会彻底清空手机原安卓数据！请确认已完成 **Google Authenticator / Steam 令牌迁移**、个人相册备份，以及本机签名固件提取。
+
+1. 解压云端产物：
    ```bash
-   git init
-   git add .
-   git commit -m "Initial Redmi K40S mainline Linux build pipeline"
-   git branch -M main
-   git remote add origin https://github.com/<你的用户名>/<仓库名>.git
-   git push -u origin main
+   zstd -d munch-efi-super.img.zst
+   zstd -d munch-rootfs-userdata.simg.zst
    ```
-2. 打开 GitHub 仓库页面 -> **Actions** -> **Build Redmi K40S (munch) Mainline Linux** -> **Run workflow**。
-3. 选择环境配置：
-   - **`server`（推荐首测）**：轻量命令行 + SSH + USB 一线通网络（编译约 20 分钟）。
-   - **`phosh`**：专为手机触屏适配的 Wayland 移动桌面 + Turnip/Freedreno 显卡驱动。
-   - **`xfce4`**：传统 Linux 桌面环境。
+2. 手机进入 **Fastboot 模式**（关机按住 **音量下 + 电源键**），刷入 UEFI、GRUB 引导区与全盘根文件系统（绝对不要擦除或改动 `vendor_boot`、`dtbo`、`modem`、`persist` 与 `mdm1m9kefs*`）：
+   ```bash
+   fastboot flash boot_a uefi-munch-boot.img
+   fastboot flash boot_b uefi-munch-boot.img
+   fastboot flash super munch-efi-super.img
+   fastboot flash userdata munch-rootfs-userdata.simg
+   fastboot set_active a
+   fastboot reboot
+   ```
+3. **首次开机与导入本机签名固件**：
+   - 手机插电脑会自动建立 USB 网卡 `172.16.42.1`，SSH 登录（默认账号 `linux` / 密码 `linux`，**联网前请立即 `passwd` 修改密码！**）：
+     ```bash
+     ssh linux@172.16.42.1
+     ```
+   - 将本地合成好的本机签名固件包 `munch-local-firmware-ready.tar.gz` 导入手机并重启即可激活 GPU / Wi-Fi 6 / 蓝牙 / 音频：
+     ```bash
+     scp munch-local-firmware-ready.tar.gz linux@172.16.42.1:/tmp/
+     ssh linux@172.16.42.1 "sudo tar -xzf /tmp/munch-local-firmware-ready.tar.gz -C / && sudo depmod -a && sudo reboot"
+     ```
+4. **连接 Wi-Fi 或启用联通 5G SIM 卡**：
+   ```bash
+   # 连接 Wi-Fi
+   sudo nmcli dev wifi connect "<WiFi名称>" password "<WiFi密码>"
 
----
-
-## 二、编译产物说明
-
-| 文件 | 用途 |
-| :--- | :--- |
-| `boot-munch.img` | Android Boot Header v3 内核镜像（含主线 `Image.gz` + 自动寻根/USB 救援 Initramfs） |
-| `vendor_boot-munch-simplefb.img` | **首刷推荐**：使用 ABL `0x9c000000` (1080×2400) 帧缓冲设备树，保证 100% 亮屏输出内核日志 |
-| `vendor_boot-munch-drm.img` | 原生 MDSS DSI + Adreno 650 DRM/KMS 硬件加速设备树镜像 |
-| `empty-dtbo.img` | 空白 DTBO 镜像（防止小米 ABL 强行叠加 Android `dtbo` 导致主线内核死机） |
-| `rootfs-munch-*.img.zst` | 卷标为 `LINUX_ROOT` 的 ARM64 根文件系统镜像（默认账号 `linux`，密码 `linux`；`root` 密码 `linux`） |
-
----
-
-## 三、零清数据双系统启动（保留澎湃 HyperOS）
-
-Redmi K40S 采用 **A/B 双槽位 (`_a` / `_b`) + Boot Header v3 (`boot` + `vendor_boot` + `dtbo`)**。推荐将澎湃 HyperOS 完整保留在当前槽位，利用**另一空闲槽位 + Type-C OTG U 盘（或移动固态）**运行原生 Linux，**不触碰机身 `userdata` 数据**：
-
-### 1. 准备工作与关键备份（必做）
-- 在澎湃系统中确保**曾成功完成过一次完整包更新**（或已刷入同版本双槽底层固件），确保 A/B 两槽底层 `xbl`/`abl`/`tz` 均可正常引导；若不确定另一槽位是否有完整底层，请先准备一份当前澎湃版本的**线刷包 (`tgz`)** 以提取 `vbmeta.img` 并随时可恢复当前槽位。
-- 重启手机至 Fastboot（关机按住 **音量下 + 电源键**），查询当前澎湃所在槽位：
-  ```bash
-  fastboot getvar current-slot
-  ```
-  > 假设下方输出 `current-slot: a`（即澎湃在 `a` 槽，我们将 Linux 刷入 **`b` 槽**；若当前为 `b`，请把下文所有 `_b` 与 `_a` 互换）。
-
-### 2. 写入 Rootfs 到 Type-C U 盘
-1. 解压 `rootfs-munch-*.img.zst` 得到 `.img` 文件（Windows 可用 7-Zip Zstandard 或 `zstd -d`）。
-2. 使用 **Rufus（DD 模式）** 或 **balenaEtcher** 将 `.img` 写入一个 Type-C U 盘（卷标会自动设为 `LINUX_ROOT`）。
-
-### 3. 刷入空闲槽位 (`b` 槽) 并启动 Linux
-从你当前澎湃版本线刷包中取出 `vbmeta.img`（用于关闭 `b` 槽 AVB 校验且保留防回滚索引），执行：
-```bash
-fastboot --disable-verity --disable-verification flash vbmeta_b vbmeta.img
-fastboot flash boot_b boot-munch.img
-fastboot flash vendor_boot_b vendor_boot-munch-simplefb.img
-fastboot flash dtbo_b empty-dtbo.img
-fastboot set_active b
-```
-拔掉电脑数据线、插上刚写好的 **Type-C U 盘**（或暂不插 U 盘直接测试 USB 救援模式），执行 `fastboot reboot`（或长按电源键开机）：
-- **插了 U 盘**：Initramfs 会在 15 秒内自动识别 `LABEL=LINUX_ROOT` 并进入完整的 Debian / Ubuntu 系统。
-- **未插 U 盘**：15 秒后自动在 `172.16.42.1` 开启 USB 网卡与 `telnet` 救援终端（电脑连手机执行 `telnet 172.16.42.1` 即可拿到主线内核 Root Shell 查看 `dmesg`）。
-
-### 4. USB 一线直连 SSH
-进入完整系统后，手机插电脑会自动创建 USB NCM 网卡（网关 `172.16.42.1`，自动给电脑分配 `172.16.42.x`）：
-```bash
-ssh linux@172.16.42.1
-# 默认密码: linux
-```
-
-### 5. 一键切回澎湃 HyperOS
-进 Fastboot 切回原槽位即可无损回到澎湃系统：
-```bash
-fastboot set_active a
-fastboot reboot
-```
-
----
-
-## 四、注入 K40S 本机签名固件（启用 GPU / Wi-Fi / 协处理器）
-
-高通安全启动（TrustZone PIL）会校验 `.mbn` 固件的机型签名，**不能混用 K40 (`alioth`) 的签名固件**。在澎湃系统开启 USB 调试连接电脑后，可在 Linux / WSL 下运行：
-```bash
-./scripts/inject_munch_firmware.sh ./munch-fw
-```
-随后将生成的 `munch-fw/lib/firmware/qcom/sm8250/xiaomi/munch/*` 拷入 U 盘 Linux 分区的 `/lib/firmware/qcom/sm8250/xiaomi/munch/` 目录，即可换刷 `vendor_boot-munch-drm.img` 测试原生 Adreno 650 DRM/Turnip 硬件加速与无线模块。
+   # 按需启用并开机自启联通 5G 数据流量 (默认 APN=3gnet, MTU=1400, 自动识别卡槽 2)
+   sudo systemctl enable --now munch-modem.service
+   ```
+5. **自定义仪表盘卡片**：
+   编辑 `/etc/munch-dashboard/custom.json` 或从局域网任意机器推送：
+   ```bash
+   curl -X POST http://172.16.42.1:8090/api/custom \
+     -H "Content-Type: application/json" \
+     -d '[{"label":"台式机 GPU","value":"58 °C","sub":"RTX 负载 72%"}]'
+   ```
