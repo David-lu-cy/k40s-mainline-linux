@@ -116,7 +116,7 @@ jobs:
           df -h
 
       - name: Compile SDX55M 5G modem tools & build Debian 13 userdata sparse rootfs
-        if: ${{ github.event_name == 'push' || inputs.build_rootfs }}
+        if: ${{ (github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip-rootfs]')) || (github.event_name == 'workflow_dispatch' && inputs.build_rootfs) }}
         run: |
           ./scripts/build_modem_tools.sh build/modem-bins
           ./scripts/build_rootfs.sh \

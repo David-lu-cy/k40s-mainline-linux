@@ -31,8 +31,15 @@ CFG="$LINUX_DIR/scripts/config"
   --enable NLS_CODEPAGE_437 \
   --enable NLS_ISO8859_1 \
   --enable USB_DWC3_QCOM \
+  --disable USB_G_SERIAL \
+  --disable USB_ETH \
+  --disable USB_ZERO \
   --enable USB_CONFIGFS \
   --enable USB_CONFIGFS_NCM \
+  --enable REGULATOR_QCOM_USB_VBUS \
+  --enable TYPEC \
+  --enable TYPEC_TCPM \
+  --enable TYPEC_QCOM_PMIC \
   --enable USB_STORAGE \
   --enable USB_UAS \
   --enable INPUT_EVDEV \

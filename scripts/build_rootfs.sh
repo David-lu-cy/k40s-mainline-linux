@@ -80,8 +80,19 @@ EOF
 cat <<'EOF' | sudo tee "$MNT/usr/local/sbin/munch-usb-gadget.sh" >/dev/null
 #!/bin/sh
 set -eu
-modprobe libcomposite 2>/dev/null || true
+for m in qcom_usb_vbus_regulator typec tcpm qcom_pmic_tcpm libcomposite usb_f_ncm; do
+  modprobe "$m" 2>/dev/null || true
+done
 mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config 2>/dev/null || true
+for rs in /sys/class/usb_role/*/role; do
+  if [ -w "$rs" ]; then
+    cur_role="$(cat "$rs" 2>/dev/null || true)"
+    if [ "$cur_role" = "none" ] || [ -z "$cur_role" ]; then
+      echo device > "$rs" 2>/dev/null || true
+    fi
+  fi
+done
+sleep 1
 GADGET=/sys/kernel/config/usb_gadget/g1
 UDC="$(ls /sys/class/udc 2>/dev/null | head -n1 || true)"
 [ -z "$UDC" ] && exit 0
@@ -102,20 +113,36 @@ ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
 EOF
 sudo chmod 0755 "$MNT/usr/local/sbin/munch-usb-gadget.sh"
 
+sudo mkdir -p "$MNT/etc/udev/rules.d"
+cat <<'EOF' | sudo tee "$MNT/etc/udev/rules.d/90-munch-usb-gadget.rules" >/dev/null
+SUBSYSTEM=="udc", ACTION=="add", RUN+="/usr/local/sbin/munch-usb-gadget.sh"
+SUBSYSTEM=="usb_role", ACTION=="change", RUN+="/usr/local/sbin/munch-usb-gadget.sh"
+EOF
+
 cat <<'EOF' | sudo tee "$MNT/usr/local/sbin/munch-kiosk-launch.sh" >/dev/null
 #!/bin/sh
 set -eu
-export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-mkdir -p "$XDG_RUNTIME_DIR"
-chmod 700 "$XDG_RUNTIME_DIR"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/munch-kiosk}"
 export WLR_LIBINPUT_NO_DEVICES=1
 
-# Wait up to 15s for DRM card and local dashboard HTTP server
+# Wait up to 12s for Adreno 650 hardware render node (after msm replaces simpledrm)
 i=0
-while [ "$i" -lt 15 ]; do
-  ls /dev/dri/card* >/dev/null 2>&1 && break
+while [ "$i" -lt 12 ]; do
+  [ -e /dev/dri/renderD128 ] && break
   i=$((i + 1))
   sleep 1
+done
+if [ ! -e /dev/dri/renderD128 ]; then
+  export WLR_RENDERER=pixman
+  export LIBGL_ALWAYS_SOFTWARE=1
+fi
+
+# Wait up to 15s for local dashboard HTTP server (:8090)
+j=0
+while [ "$j" -lt 30 ]; do
+  curl -sf http://127.0.0.1:8090/api/stats >/dev/null 2>&1 && break
+  j=$((j + 1))
+  sleep 0.5
 done
 
 if command -v cog >/dev/null 2>&1; then
@@ -191,15 +218,21 @@ cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-kiosk.service" >/dev/null
 Description=Redmi K40S Wayland OLED Touch Dashboard Kiosk
 After=systemd-user-sessions.service munch-dashboard.service seatd.service
 Wants=munch-dashboard.service seatd.service
+Conflicts=getty@tty7.service
 
 [Service]
 Type=simple
 User=linux
-PAMName=login
+Group=linux
+SupplementaryGroups=video render input seat tty
+RuntimeDirectory=munch-kiosk
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/munch-kiosk
 TTYPath=/dev/tty7
 TTYReset=yes
 TTYVHangup=yes
 StandardInput=tty
+ExecStartPre=+/bin/sh -c 'chvt 7 || true'
 ExecStart=/usr/local/sbin/munch-kiosk-launch.sh
 Restart=always
 RestartSec=4

@@ -70,6 +70,7 @@ cp "$STAGE/busybox-arm64" "$ROOT/bin/busybox"
 chmod 0755 "$ROOT/bin/busybox"
 
 for applet in sh ash mount umount switch_root sleep cat echo ls mkdir mknod ln rm cp mv \
+              tar gzip gunzip zcat sync chroot \
               dmesg blkid findfs losetup mdev ip ifconfig udhcpd telnetd uname grep sed cut tr; do
   ln -sf busybox "$ROOT/bin/$applet"
 done
@@ -137,6 +138,23 @@ if [ "$FORCE_RESCUE" -eq 0 ]; then
     if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
       echo "[init] Found rootfs partition: $ROOT_DEV"
       if mount -o rw "$ROOT_DEV" /mnt/root && { [ -x /mnt/root/sbin/init ] || [ -L /mnt/root/sbin/init ]; }; then
+        EFI_DEV="$(findfs LABEL=MUNCHEFI 2>/dev/null || true)"
+        if [ -n "$EFI_DEV" ] && mount -t vfat -o rw "$EFI_DEV" /mnt/backing 2>/dev/null; then
+          INSTALLED_ANY=0
+          for pkg in /mnt/backing/[Aa][Uu][Tt][Oo][Ii][Nn][Ss][Tt]/*.[Tt][Gg][Zz] /mnt/backing/[Aa][Uu][Tt][Oo][Ii][Nn][Ss][Tt]/*.tar.gz; do
+            [ -f "$pkg" ] || continue
+            echo "[init] Auto-installing $(basename "$pkg") into rootfs..."
+            if tar -xzf "$pkg" -C /mnt/root; then
+              rm -f "$pkg"
+              INSTALLED_ANY=1
+            fi
+          done
+          if [ "$INSTALLED_ANY" -eq 1 ]; then
+            chroot /mnt/root /sbin/depmod -a 2>/dev/null || chroot /mnt/root /usr/sbin/depmod -a 2>/dev/null || true
+          fi
+          sync
+          umount /mnt/backing 2>/dev/null || true
+        fi
         echo "[init] Switching root into $ROOT_DEV..."
         umount -l /dev/pts /sys/kernel/config 2>/dev/null || true
         exec switch_root /mnt/root /sbin/init
