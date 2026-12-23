@@ -90,6 +90,26 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
         magic, ksz, rsz, osv, hsz, _, _, _, _, ver = struct.unpack_from("<8s9I", hdr, 0)
         self.assertEqual((magic, ksz, rsz, osv, hsz, ver), (b"ANDROID!", 1234, 56, 0x1A000193, 1580, 3))
 
+    def test_inline_python_in_shell_and_elf64_check(self) -> None:
+        for sh in (ROOT / "scripts").glob("*.sh"):
+            lines = sh.read_text(encoding="utf-8").splitlines()
+            i = 0
+            while i < len(lines):
+                if "<<'PY'" in lines[i]:
+                    i += 1
+                    block = []
+                    while i < len(lines) and lines[i].strip() != "PY":
+                        block.append(lines[i])
+                        i += 1
+                    ast.parse("\n".join(block), filename=f"{sh.name}:PY")
+                i += 1
+        fake_elf = struct.pack("<4sBB10xHH", b"\x7fELF", 2, 1, 2, 183)
+        magic, ei_class, _, _, e_machine = struct.unpack("<4sBB10xHH", fake_elf)
+        self.assertEqual((magic, ei_class, e_machine), (b"\x7fELF", 2, 183))
+        uefi_sh = (ROOT / "scripts" / "build_uefi_and_efi_super.sh").read_text(encoding="utf-8")
+        self.assertIn("truncate -s 512M", uefi_sh)
+        self.assertIn("mkfs.vfat -F 32 -S 4096 -s 1", uefi_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

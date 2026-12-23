@@ -54,7 +54,7 @@ bb = extract_dir / "bin" / "busybox"
 if not bb.is_file():
     bb = extract_dir / "usr" / "bin" / "busybox"
 hdr = bb.read_bytes()[:20]
-magic, ei_class, _, _, e_machine = struct.unpack("<4sBB10xH2x", hdr)
+magic, ei_class, _, _, e_machine = struct.unpack("<4sBB10xHH", hdr)
 if magic != b"\x7fELF" or ei_class != 2 or e_machine != 183:
     raise RuntimeError(f"Unexpected ELF header on busybox binary (machine={e_machine})")
 

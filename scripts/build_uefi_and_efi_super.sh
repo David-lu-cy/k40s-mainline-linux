@@ -9,14 +9,21 @@ OUT_DIR="${4:?}"
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+LOOP_DEV=""
+cleanup_uefi() {
+  sudo umount -lf "$STAGE/efi_mnt" 2>/dev/null || true
+  [[ -n "$LOOP_DEV" ]] && sudo losetup -d "$LOOP_DEV" 2>/dev/null || true
+  rm -rf "$STAGE"
+}
+trap cleanup_uefi EXIT
 
 echo "==> Building standalone BootShim (FD_BASE=0xCE000000, FD_SIZE=0x00700000) & fetching munch_UEFI.fd..."
 git clone --depth=1 https://github.com/0xSelenicDove/edk2-msm-munch.git "$STAGE/edk2-munch"
 make -C "$STAGE/edk2-munch/tools/BootShim" \
   CROSS_COMPILE=aarch64-linux-gnu- \
   UEFI_BASE=0xCE000000 \
-  UEFI_SIZE=0x00700000
+  UEFI_SIZE=0x00700000 \
+  BootShim.bin
 
 UEFI_ZIP_URL="https://github.com/0xSelenicDove/edk2-msm-munch/releases/download/munch-uefi-c5189007d8f73f1a09a884ec9d618f3ede54d64f/uefi-installer-munch.zip"
 curl -fL --retry 3 -o "$STAGE/uefi-installer-munch.zip" "$UEFI_ZIP_URL"
@@ -86,21 +93,27 @@ EOF
 grub-mkstandalone \
   -O arm64-efi \
   -o "$STAGE/BOOTAA64.EFI" \
-  --modules="part_gpt fat ext2 normal boot linux fdt search search_label search_fs_uuid configfile echo test sleep gzio" \
+  --modules="part_gpt fat ext2 efi_gop normal boot linux fdt search search_label search_fs_uuid configfile echo test sleep gzio" \
   "boot/grub/grub.cfg=$STAGE/grub.cfg"
 
 EFI_IMG="$STAGE/munch-efi-super.img"
-truncate -s 192M "$EFI_IMG"
-# K40S UFS logical block size is 4096 bytes; FAT32 MUST use -S 4096
-mkfs.vfat -F 32 -S 4096 -n MUNCHEFI "$EFI_IMG"
+# FAT32 requires >=65,525 clusters; at 4096B/sector (-S 4096 -s 1), 512 MiB yields ~130k clusters
+truncate -s 512M "$EFI_IMG"
+mkfs.vfat -F 32 -S 4096 -s 1 -n MUNCHEFI "$EFI_IMG"
 
-export MTOOLS_SKIP_CHECK=1
-mmd -i "$EFI_IMG" ::/EFI ::/EFI/BOOT ::/boot
-mcopy -i "$EFI_IMG" "$STAGE/BOOTAA64.EFI" ::/EFI/BOOT/BOOTAA64.EFI
-mcopy -i "$EFI_IMG" "$STAGE/grub.cfg" ::/EFI/BOOT/grub.cfg
-mcopy -i "$EFI_IMG" "$KERNEL_IMAGE" ::/boot/Image
-mcopy -i "$EFI_IMG" "$DTB_FILE" ::/boot/sm8250-xiaomi-munch.dtb
-mcopy -i "$EFI_IMG" "$INITRAMFS_FILE" ::/boot/initramfs.cpio.gz
+mkdir -p "$STAGE/efi_mnt"
+LOOP_DEV="$(sudo losetup --find --show --sector-size 4096 "$EFI_IMG")"
+sudo mount -t vfat "$LOOP_DEV" "$STAGE/efi_mnt"
+sudo mkdir -p "$STAGE/efi_mnt/EFI/BOOT" "$STAGE/efi_mnt/boot"
+sudo cp -f "$STAGE/BOOTAA64.EFI" "$STAGE/efi_mnt/EFI/BOOT/BOOTAA64.EFI"
+sudo cp -f "$STAGE/grub.cfg" "$STAGE/efi_mnt/EFI/BOOT/grub.cfg"
+sudo cp -f "$KERNEL_IMAGE" "$STAGE/efi_mnt/boot/Image"
+sudo cp -f "$DTB_FILE" "$STAGE/efi_mnt/boot/sm8250-xiaomi-munch.dtb"
+sudo cp -f "$INITRAMFS_FILE" "$STAGE/efi_mnt/boot/initramfs.cpio.gz"
+sudo sync
+sudo umount "$STAGE/efi_mnt"
+sudo losetup -d "$LOOP_DEV"
+LOOP_DEV=""
 
 zstd -T0 -10 --rm "$EFI_IMG" -o "$OUT_DIR/munch-efi-super.img.zst"
 echo "==> Built UEFI boot & MUNCHEFI super image in $OUT_DIR"

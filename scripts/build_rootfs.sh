@@ -41,7 +41,9 @@ mkfs.ext4 -F -b 4096 -L LINUX_ROOT "$RAW_IMG"
 sudo mount -o loop "$RAW_IMG" "$MNT"
 
 echo "==> Running Debian 13 ($SUITE / arm64) debootstrap..."
-sudo debootstrap --arch=arm64 --components=main,contrib,non-free-firmware "$SUITE" "$MNT" https://deb.debian.org/debian
+KEYRING_ARG=()
+[[ -f /usr/share/keyrings/debian-archive-keyring.gpg ]] && KEYRING_ARG=(--keyring=/usr/share/keyrings/debian-archive-keyring.gpg)
+sudo debootstrap "${KEYRING_ARG[@]}" --arch=arm64 --components=main,contrib,non-free-firmware "$SUITE" "$MNT" https://deb.debian.org/debian
 
 echo "==> Installing kernel modules, SDX55M modem binaries, and dashboard overlay..."
 sudo mkdir -p "$MNT/lib/modules" \
@@ -230,11 +232,19 @@ sudo mount -t proc proc "$MNT/proc"
 sudo mount -t sysfs sysfs "$MNT/sys"
 sudo mount --bind /dev "$MNT/dev"
 sudo mount --bind /dev/pts "$MNT/dev/pts"
+sudo rm -f "$MNT/etc/resolv.conf"
+sudo cp -L /etc/resolv.conf "$MNT/etc/resolv.conf"
 
 echo "==> Configuring Debian 13 packages, nftables IPv6 firewall, and lean Wayland kiosk..."
 sudo chroot "$MNT" /bin/bash -euo pipefail -s "$UI_MODE" <<'CHROOT_EOF'
 UI_MODE="$1"
 export DEBIAN_FRONTEND=noninteractive
+
+cat > /usr/sbin/policy-rc.d <<'EOF'
+#!/bin/sh
+exit 101
+EOF
+chmod 0755 /usr/sbin/policy-rc.d
 
 echo "k40s-linux" > /etc/hostname
 cat > /etc/hosts <<'EOF'
@@ -332,7 +342,7 @@ for kver_dir in /lib/modules/*; do
 done
 
 apt-get clean
-rm -rf /var/lib/apt/lists/*
+rm -rf /var/lib/apt/lists/* /usr/sbin/policy-rc.d
 CHROOT_EOF
 
 cleanup

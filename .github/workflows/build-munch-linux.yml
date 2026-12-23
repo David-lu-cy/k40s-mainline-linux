@@ -57,13 +57,13 @@ jobs:
             dwarves ccache git curl patch cpio gzip xz-utils zstd unzip python3 \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu device-tree-compiler \
             grub-common grub-efi-arm64-bin mtools dosfstools \
-            android-sdk-libsparse-utils debootstrap e2fsprogs
+            android-sdk-libsparse-utils debootstrap debian-archive-keyring e2fsprogs
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
-          key: munch-74-ccache-${{ github.ref_name }}
+          key: munch-74-ccache-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             munch-74-ccache-
 
@@ -96,6 +96,13 @@ jobs:
 
           tar -C build/modules -I 'zstd -T0 -10' -cf build/out/kernel-modules-munch.tar.zst lib
           ccache -s
+
+      - name: Save ccache after kernel build
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: munch-74-ccache-${{ github.ref_name }}-${{ github.run_id }}
 
       - name: Build Initramfs, EDK2 UEFI boot.img, and 4K-FAT32 GRUB super image
         run: |
