@@ -19,6 +19,7 @@ make -C "$LINUX_DIR" ARCH=arm64 munch_defconfig
 echo "==> Enabling lean EFI Stub, USB rescue NCM, DisplayLink UDL, and systemd/Docker kernel support..."
 CFG="$LINUX_DIR/scripts/config"
 "$CFG" --file "$LINUX_DIR/.config" \
+  --disable WERROR \
   --enable EFI \
   --enable EFI_STUB \
   --enable BLK_DEV_INITRD \

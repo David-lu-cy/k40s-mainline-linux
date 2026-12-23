@@ -32,13 +32,35 @@ cat "$STAGE/edk2-munch/tools/BootShim/BootShim.bin" "$STAGE/munch_UEFI.fd" | gzi
 EMPTY_DIR="$STAGE/empty" && mkdir -p "$EMPTY_DIR"
 (cd "$EMPTY_DIR" && find . -mindepth 1 -print0 | cpio --null -o -H newc | gzip -9 > "$STAGE/empty.cpio.gz")
 
-mkbootimg \
-  --header_version 3 \
-  --kernel "$STAGE/uefi-kernel.gz" \
-  --ramdisk "$STAGE/empty.cpio.gz" \
-  --os_version 14.0.0 \
-  --os_patch_level 2026-01 \
-  -o "$OUT_DIR/uefi-munch-boot.img"
+python3 - "$STAGE/uefi-kernel.gz" "$STAGE/empty.cpio.gz" "$OUT_DIR/uefi-munch-boot.img" <<'PY'
+import struct, sys
+from pathlib import Path
+
+kernel = Path(sys.argv[1]).read_bytes()
+ramdisk = Path(sys.argv[2]).read_bytes()
+out = Path(sys.argv[3])
+
+def pad4096(b: bytes) -> bytes:
+    rem = len(b) % 4096
+    return b if rem == 0 else b + b"\x00" * (4096 - rem)
+
+# Exact Android Boot Image Header v3 matching K40S stock boot_a.img (hdr_sz=1580, osv=0x1a000193, page=4096)
+hdr = struct.pack(
+    "<8s9I1536s",
+    b"ANDROID!",
+    len(kernel),
+    len(ramdisk),
+    0x1A000193,
+    1580,
+    0, 0, 0, 0,
+    3,
+    b"",
+)
+assert len(hdr) == 1580
+img = pad4096(hdr) + pad4096(kernel) + pad4096(ramdisk)
+out.write_bytes(img)
+print(f"Packed Header v3 boot.img: {out} ({len(img):,} bytes)")
+PY
 
 echo "==> Building standalone ARM64 GRUB EFI & 4096-sector FAT32 super partition image (MUNCHEFI)..."
 cat > "$STAGE/grub.cfg" <<'EOF'

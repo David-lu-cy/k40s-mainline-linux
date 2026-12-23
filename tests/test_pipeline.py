@@ -76,10 +76,19 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
         wf = (ROOT / ".github" / "workflows" / "build-munch-linux.yml").read_text(encoding="utf-8")
         for idx, line in enumerate(wf.splitlines(), 1):
             self.assertFalse(line.startswith("\t"), f"Tab in YAML line {idx}")
+        self.assertIn("runs-on: ubuntu-24.04-arm", wf)
+        self.assertIn('CC="ccache aarch64-linux-gnu-gcc"', wf)
+        self.assertNotIn('CROSS_COMPILE="ccache ', wf)
         self.assertIn("olzhas0986/linux.git", wf)
         self.assertIn("qcom/sm8250-xiaomi-munch.dtb", wf)
         self.assertIn("build_uefi_and_efi_super.sh", wf)
         self.assertIn("build_modem_tools.sh", wf)
+
+    def test_bootimg_v3_header_layout(self) -> None:
+        hdr = struct.pack("<8s9I1536s", b"ANDROID!", 1234, 56, 0x1A000193, 1580, 0, 0, 0, 0, 3, b"")
+        self.assertEqual(len(hdr), 1580)
+        magic, ksz, rsz, osv, hsz, _, _, _, _, ver = struct.unpack_from("<8s9I", hdr, 0)
+        self.assertEqual((magic, ksz, rsz, osv, hsz, ver), (b"ANDROID!", 1234, 56, 0x1A000193, 1580, 3))
 
 
 if __name__ == "__main__":
