@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Qualcomm QRTR TFTP Server v3 (service 4096, version 3) for SDX55M on Mainline Linux.
+
+Implements the exact wire protocol and path translation of linux-msm/tqftpserv +
+mi-10-hotspot's -v <version> patch using libqrtr.so.1, serving carrier MCFG configs
+(/readonly/firmware/modem_pr/..., /readonly/firmware/image/..., /readwrite/...) over AF_QIPCRTR.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import errno
+import glob
+import os
+import select
+import struct
+import sys
+
+OP_RRQ = 1
+OP_WRQ = 2
+OP_DATA = 3
+OP_ACK = 4
+OP_ERROR = 5
+OP_OACK = 6
+
+TFTP_ERROR_UNDEF = 0
+TFTP_ERROR_ENOENT = 1
+TFTP_ERROR_EACCESS = 2
+TFTP_ERROR_ENOSPACE = 3
+TFTP_ERROR_EBADOP = 4
+TFTP_ERROR_EOPTNEG = 8
+ERROR_END_OF_TRANSFER = 9
+
+MIN_BLKSIZE, MAX_BLKSIZE = 8, 65464
+MIN_WSIZE, MAX_WSIZE = 1, 65535
+MAX_RSIZE = 100 * 1024 * 1024
+MIN_TIMEOUTMS, MAX_TIMEOUTMS = 1, 255000
+
+QRTR_PORT_CTRL = 0xFFFFFFFE
+QRTR_TYPE_BYE = 3
+QRTR_TYPE_DEL_CLIENT = 2
+
+READONLY_PATH = "/readonly/firmware/image/"
+READONLY_FW_BASE = "/readonly/firmware/"
+READONLY_MODEM_PATH = "/readonly/firmware/modem_pr"
+READONLY_VENDOR_PATH = "/readonly/vendor/firmware/"
+READONLY_VENDOR_MNT_PATH = "/readonly/vendor/firmware_mnt/image/"
+READWRITE_PATH = "/readwrite/"
+
+FIRMWARE_BASE = "/lib/firmware/"
+TQFTPSERV_RW_DIR = "/var/lib/tqftpserv"
+
+# struct sockaddr_qrtr { uint16_t sq_family; uint32_t sq_node; uint32_t sq_port; } (12 bytes)
+SOCKADDR_QRTR_FMT = "<H2xII"
+SOCKADDR_QRTR_LEN = 12
+
+
+def sanitize_path(path: str) -> bool:
+    if not path:
+        return False
+    p = path[1:] if path.startswith("/") else path
+    if not p:
+        return False
+    parts = p.split("/")
+    return all(part and part != ".." for part in parts)
+
+
+def _remoteproc_dirs() -> list[str]:
+    dirs: list[str] = ["qcom/sm8250/xiaomi/munch"]
+    try:
+        for attr in sorted(glob.glob("/sys/class/remoteproc/*/firmware")):
+            val = open(attr, "r", encoding="utf-8", errors="ignore").read().strip()
+            if val:
+                d = os.path.dirname(val)
+                if d and d not in dirs:
+                    dirs.insert(0, d)
+    except OSError:
+        pass
+    return dirs
+
+
+def resolve_path(req_path: str, write_mode: bool = False, fw_base: str = FIRMWARE_BASE, rw_dir: str = TQFTPSERV_RW_DIR) -> str | None:
+    if not sanitize_path(req_path):
+        return None
+    if req_path.startswith(READWRITE_PATH):
+        rel = req_path[len(READWRITE_PATH):]
+        full = os.path.normpath(os.path.join(rw_dir, rel))
+        if not full.startswith(os.path.normpath(rw_dir) + os.sep):
+            return None
+        if write_mode:
+            os.makedirs(os.path.dirname(full), mode=0o700, exist_ok=True)
+        return full
+
+    if write_mode:
+        return None
+
+    rel: str | None = None
+    if req_path.startswith(READONLY_PATH):
+        rel = req_path[len(READONLY_PATH):]
+    elif req_path.startswith(READONLY_MODEM_PATH):
+        rel = req_path[len(READONLY_FW_BASE):]
+    elif req_path.startswith(READONLY_VENDOR_MNT_PATH):
+        rel = req_path[len(READONLY_VENDOR_MNT_PATH):]
+    elif req_path.startswith(READONLY_VENDOR_PATH):
+        rel = req_path[len(READONLY_VENDOR_PATH):]
+    else:
+        return None
+
+    sysfs_fw = ""
+    try:
+        sysfs_fw = open("/sys/module/firmware_class/parameters/path", "r", encoding="utf-8").read().strip()
+    except OSError:
+        pass
+
+    candidates: list[str] = []
+    for rdir in _remoteproc_dirs():
+        if sysfs_fw:
+            candidates.append(os.path.join(sysfs_fw, rdir, rel))
+        candidates.append(os.path.join(fw_base, "updates", rdir, rel))
+        candidates.append(os.path.join(fw_base, rdir, rel))
+    candidates.append(os.path.join(fw_base, rel))
+    candidates.append(os.path.join("/run/munch-modem/modem_part/image", rel))
+
+    for cand in candidates:
+        norm = os.path.normpath(cand)
+        if os.path.isfile(norm):
+            return norm
+    return None
+
+
+def parse_rrq_wrq(pkt: bytes) -> tuple[str, str, dict[str, int], bool] | None:
+    if len(pkt) < 4:
+        return None
+    parts = pkt[2:].split(b"\x00")
+    if len(parts) < 3 or parts[-1] != b"":
+        return None
+    tokens = [x.decode("ascii", errors="replace") for x in parts[:-1]]
+    if len(tokens) < 2:
+        return None
+    filename, mode = tokens[0], tokens[1]
+    rest = tokens[2:]
+    if len(rest) % 2 != 0:
+        return None
+    opts: dict[str, int] = {
+        "blksize": 512,
+        "timeoutms": 1000,
+        "tsize": -1,
+        "rsize": 0,
+        "wsize": 1,
+        "seek": -1,
+    }
+    do_oack = len(rest) > 0
+    for i in range(0, len(rest), 2):
+        k, v_str = rest[i], rest[i + 1]
+        if k in opts:
+            try:
+                v = int(v_str, 10)
+            except ValueError:
+                return None
+            if k == "blksize" and not (MIN_BLKSIZE <= v <= MAX_BLKSIZE):
+                return None
+            if k == "timeoutms" and not (MIN_TIMEOUTMS <= v <= MAX_TIMEOUTMS):
+                return None
+            if k == "tsize" and v < 0:
+                return None
+            if k == "rsize" and not (1 <= v <= MAX_RSIZE):
+                return None
+            if k == "wsize" and not (MIN_WSIZE <= v <= MAX_WSIZE):
+                return None
+            if k == "seek" and v < 0:
+                return None
+            opts[k] = v
+    return filename, mode, opts, do_oack
+
+
+def build_oack(blksize: int, timeoutms: int, tsize: int, wsize: int, rsize: int, seek: int) -> bytes:
+    out = bytearray(b"\x00\x06")
+    out += b"blksize\x00" + str(blksize).encode("ascii") + b"\x00"
+    out += b"timeoutms\x00" + str(timeoutms).encode("ascii") + b"\x00"
+    if tsize != -1:
+        out += b"tsize\x00" + str(tsize).encode("ascii") + b"\x00"
+    if wsize:
+        out += b"wsize\x00" + str(wsize).encode("ascii") + b"\x00"
+    if rsize:
+        out += b"rsize\x00" + str(rsize).encode("ascii") + b"\x00"
+    if seek >= 0:
+        out += b"seek\x00" + str(seek).encode("ascii") + b"\x00"
+    return bytes(out)
+
+
+def build_error(code: int, msg: str) -> bytes:
+    return struct.pack("!HH", OP_ERROR, code) + msg.encode("ascii", errors="replace") + b"\x00"
+
+
+def build_ack(block: int) -> bytes:
+    return struct.pack("!HH", OP_ACK, block & 0xFFFF)
+
+
+class QrtrRuntime:
+    def __init__(self) -> None:
+        self.lq = ctypes.CDLL("libqrtr.so.1")
+        self.lc = ctypes.CDLL("libc.so.6", use_errno=True)
+        self.lq.qrtr_open.argtypes = [ctypes.c_int]
+        self.lq.qrtr_open.restype = ctypes.c_int
+        self.lq.qrtr_publish.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint16]
+        self.lq.qrtr_publish.restype = ctypes.c_int
+        self.lc.connect.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self.lc.connect.restype = ctypes.c_int
+        self.lc.send.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+        self.lc.send.restype = ctypes.c_ssize_t
+        self.lc.recvfrom.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32)]
+        self.lc.recvfrom.restype = ctypes.c_ssize_t
+
+    def open_sock(self) -> int:
+        return int(self.lq.qrtr_open(0))
+
+    def publish(self, fd: int, service: int, version: int, instance: int = 0) -> int:
+        return int(self.lq.qrtr_publish(fd, service, version, instance))
+
+    def connect(self, fd: int, sq_raw: bytes) -> int:
+        return int(self.lc.connect(fd, sq_raw, len(sq_raw)))
+
+    def send(self, fd: int, payload: bytes) -> int:
+        return int(self.lc.send(fd, payload, len(payload), 0))
+
+    def recvfrom(self, fd: int, max_len: int) -> tuple[bytes, bytes, int, int] | None:
+        buf = ctypes.create_string_buffer(max_len)
+        sq = ctypes.create_string_buffer(32)
+        slen = ctypes.c_uint32(32)
+        n = int(self.lc.recvfrom(fd, buf, max_len, 0, sq, ctypes.byref(slen)))
+        if n < 0:
+            return None
+        sq_raw = sq.raw[:SOCKADDR_QRTR_LEN]
+        _fam, node, port = struct.unpack(SOCKADDR_QRTR_FMT, sq_raw)
+        return buf.raw[:n], sq_raw, node, port
+
+    def send_error_to(self, sq_raw: bytes, code: int, msg: str) -> None:
+        s = self.open_sock()
+        if s < 0:
+            return
+        try:
+            if self.connect(s, sq_raw) >= 0:
+                self.send(s, build_error(code, msg))
+        finally:
+            os.close(s)
+
+
+class ClientSession:
+    def __init__(self, mode: str, sock: int, fd: int, sq_raw: bytes, node: int, port: int, opts: dict[str, int]) -> None:
+        self.mode = mode  # "r" or "w"
+        self.sock = sock
+        self.fd = fd
+        self.sq_raw = sq_raw
+        self.node = node
+        self.port = port
+        self.blksize = opts["blksize"]
+        self.rsize = opts["rsize"]
+        self.wsize = opts["wsize"]
+        self.timeoutms = opts["timeoutms"]
+        self.seek = 0 if opts["seek"] < 0 else opts["seek"]
+        self.blk_expected = 1
+        self.write_buf = bytearray()
+
+    def close(self) -> None:
+        for h in (self.sock, self.fd):
+            if h >= 0:
+                try:
+                    os.close(h)
+                except OSError:
+                    pass
+        self.sock = -1
+        self.fd = -1
+
+
+def send_data_block(rt: QrtrRuntime, c: ClientSession, block: int, offset: int, response_size: int, has_rsize_limit: bool) -> int:
+    try:
+        chunk = os.pread(c.fd, c.blksize, offset)
+    except OSError:
+        rt.send(c.sock, build_error(TFTP_ERROR_UNDEF, "Read error"))
+        return -1
+    if has_rsize_limit:
+        if response_size > len(chunk):
+            return -errno.EINVAL
+        chunk = chunk[:response_size]
+    pkt = struct.pack("!HH", OP_DATA, block & 0xFFFF) + chunk
+    rc = rt.send(c.sock, pkt)
+    return len(chunk) if rc >= 0 else -1
+
+
+def serve(version: int, debug: bool) -> int:
+    os.makedirs(TQFTPSERV_RW_DIR, mode=0o700, exist_ok=True)
+    rt = QrtrRuntime()
+    ctrl_fd = rt.open_sock()
+    if ctrl_fd < 0:
+        print("tqftpserv-v3: failed to open qrtr socket", file=sys.stderr, flush=True)
+        return 1
+    if rt.publish(ctrl_fd, 4096, version, 0) < 0:
+        print(f"tqftpserv-v3: failed to publish QRTR service 4096 v{version}", file=sys.stderr, flush=True)
+        return 1
+    print(f"tqftpserv-v3: published QRTR TFTP service 4096 version {version}", flush=True)
+
+    sessions: dict[int, ClientSession] = {}
+
+    def drop(sfd: int) -> None:
+        sess = sessions.pop(sfd, None)
+        if sess:
+            sess.close()
+
+    while True:
+        watch = [ctrl_fd, *sessions.keys()]
+        try:
+            readable, _, _ = select.select(watch, [], [])
+        except InterruptedError:
+            continue
+
+        for sfd in list(readable):
+            if sfd in sessions:
+                c = sessions[sfd]
+                rec = rt.recvfrom(sfd, c.blksize + 64 if c.mode == "w" else 256)
+                if rec is None:
+                    drop(sfd)
+                    continue
+                pkt, _sq, node, port = rec
+                if node != c.node or port != c.port or len(pkt) < 4:
+                    drop(sfd)
+                    continue
+                opcode, num = struct.unpack("!HH", pkt[:4])
+
+                if c.mode == "r":
+                    if opcode == OP_ERROR:
+                        if num == ERROR_END_OF_TRANSFER and debug:
+                            print(f"tqftpserv-v3: end-of-transfer from {node}:{port}", flush=True)
+                        drop(sfd)
+                        continue
+                    if opcode != OP_ACK:
+                        rt.send(sfd, build_error(TFTP_ERROR_EBADOP, "Expected ACK opcode"))
+                        drop(sfd)
+                        continue
+                    last = num
+                    if c.rsize > 0 and last * c.blksize > c.rsize:
+                        drop(sfd)
+                        continue
+                    keep = True
+                    for blk in range(last, last + c.wsize):
+                        off = c.seek + blk * c.blksize
+                        has_limit = False
+                        resp_sz = 0
+                        if c.rsize > 0 and (blk + 1) * c.blksize > c.rsize:
+                            has_limit = True
+                            resp_sz = c.rsize - blk * c.blksize if blk * c.blksize < c.rsize else 0
+                        sent = send_data_block(rt, c, blk + 1, off, resp_sz, has_limit)
+                        if sent < 0:
+                            keep = False
+                            break
+                        if sent < c.blksize:
+                            break
+                        if c.rsize > 0 and (blk + 1) * c.blksize > c.rsize:
+                            break
+                    if not keep:
+                        drop(sfd)
+                else:
+                    if opcode != OP_DATA:
+                        rt.send(sfd, build_error(TFTP_ERROR_EBADOP, "Expected DATA opcode"))
+                        drop(sfd)
+                        continue
+                    payload = pkt[4:]
+                    if num != c.blk_expected:
+                        rt.send(sfd, build_error(TFTP_ERROR_EBADOP, "Block number out of sequence"))
+                        if (c.blk_expected % c.wsize) == 0:
+                            c.blk_expected -= c.wsize + 1
+                        else:
+                            c.blk_expected -= (c.blk_expected % c.wsize) - 1
+                        c.write_buf.clear()
+                        continue
+                    c.blk_expected = (c.blk_expected + 1) & 0xFFFF
+                    c.write_buf += payload
+                    if (num % c.wsize == 0) or (len(payload) < c.blksize):
+                        try:
+                            os.write(c.fd, bytes(c.write_buf))
+                        except OSError:
+                            rt.send(sfd, build_error(TFTP_ERROR_ENOSPACE, "Disk full or write error"))
+                            drop(sfd)
+                            continue
+                        c.write_buf.clear()
+                        rt.send(sfd, build_ack(num))
+                    if len(payload) < c.blksize:
+                        drop(sfd)
+                continue
+
+            if sfd == ctrl_fd:
+                rec = rt.recvfrom(ctrl_fd, 4096)
+                if rec is None:
+                    continue
+                pkt, sq_raw, node, port = rec
+                if port == QRTR_PORT_CTRL:
+                    if len(pkt) >= 4:
+                        cmd = struct.unpack_from("<I", pkt, 0)[0]
+                        if cmd == QRTR_TYPE_BYE:
+                            for k, sess in list(sessions.items()):
+                                if sess.node == node and sess.mode == "w":
+                                    drop(k)
+                        elif cmd == QRTR_TYPE_DEL_CLIENT and len(pkt) >= 12:
+                            _, dnode, dport = struct.unpack_from("<III", pkt, 0)
+                            for k, sess in list(sessions.items()):
+                                if sess.node == dnode and sess.port == dport and sess.mode == "w":
+                                    drop(k)
+                    continue
+
+                if len(pkt) < 2:
+                    continue
+                opcode = struct.unpack("!H", pkt[:2])[0]
+                if opcode not in (OP_RRQ, OP_WRQ):
+                    continue
+                parsed = parse_rrq_wrq(pkt)
+                if not parsed:
+                    rt.send_error_to(sq_raw, TFTP_ERROR_EOPTNEG, "Option negotiation failed")
+                    continue
+                filename, mode_s, opts, do_oack = parsed
+                if mode_s.lower() != "octet":
+                    rt.send_error_to(sq_raw, TFTP_ERROR_EBADOP, "Only octet mode supported")
+                    continue
+                if not sanitize_path(filename):
+                    rt.send_error_to(sq_raw, TFTP_ERROR_EACCESS, "Access violation")
+                    continue
+
+                is_write = opcode == OP_WRQ
+                real = resolve_path(filename, write_mode=is_write)
+                if debug or True:
+                    print(f"tqftpserv-v3: {'WRQ' if is_write else 'RRQ'} {filename} -> {real or 'ENOENT'} (from {node}:{port})", flush=True)
+
+                if is_write:
+                    if not real:
+                        rt.send_error_to(sq_raw, TFTP_ERROR_EACCESS, "Access violation")
+                        continue
+                    try:
+                        wflags = os.O_WRONLY | os.O_CREAT | (0 if opts["seek"] > 0 else os.O_TRUNC)
+                        ffd = os.open(real, wflags, 0o600)
+                        if opts["seek"] > 0:
+                            os.lseek(ffd, opts["seek"], os.SEEK_SET)
+                    except OSError:
+                        rt.send_error_to(sq_raw, TFTP_ERROR_EACCESS, "Access violation")
+                        continue
+                    csock = rt.open_sock()
+                    if csock < 0 or rt.connect(csock, sq_raw) < 0:
+                        if csock >= 0:
+                            os.close(csock)
+                        os.close(ffd)
+                        continue
+                    sess = ClientSession("w", csock, ffd, sq_raw, node, port, opts)
+                    sessions[csock] = sess
+                    if do_oack:
+                        rt.send(csock, build_oack(sess.blksize, sess.timeoutms, opts["tsize"], sess.wsize, sess.rsize, opts["seek"]))
+                    else:
+                        rt.send(csock, build_ack(0))
+                else:
+                    csock = rt.open_sock()
+                    if csock < 0:
+                        continue
+                    if rt.connect(csock, sq_raw) < 0:
+                        os.close(csock)
+                        continue
+                    if not real:
+                        rt.send(csock, build_error(TFTP_ERROR_ENOENT, "file not found"))
+                        os.close(csock)
+                        continue
+                    try:
+                        ffd = os.open(real, os.O_RDONLY)
+                        fsize = os.fstat(ffd).st_size
+                    except OSError:
+                        rt.send(csock, build_error(TFTP_ERROR_ENOENT, "file not found"))
+                        os.close(csock)
+                        continue
+                    tsize_resp = fsize if opts["tsize"] != -1 else -1
+                    sess = ClientSession("r", csock, ffd, sq_raw, node, port, opts)
+                    sessions[csock] = sess
+                    if do_oack:
+                        rt.send(csock, build_oack(sess.blksize, sess.timeoutms, tsize_resp, sess.wsize, sess.rsize, opts["seek"]))
+                    else:
+                        if send_data_block(rt, sess, 1, sess.seek, 0, False) < 0:
+                            drop(csock)
+
+
+def _self_test() -> None:
+    import tempfile
+
+    assert sanitize_path("/readonly/firmware/modem_pr/so/549_0_0.mbn")
+    assert sanitize_path("/readwrite/server_check.txt")
+    assert not sanitize_path("/readwrite//etc/passwd")
+    assert not sanitize_path("/readonly/firmware/image/../../etc/shadow")
+
+    with tempfile.TemporaryDirectory() as td:
+        fw = os.path.join(td, "fw")
+        rw = os.path.join(td, "rw")
+        mcfg = os.path.join(fw, "qcom", "sm8250", "xiaomi", "munch", "modem_pr", "so", "549_0_0.mbn")
+        os.makedirs(os.path.dirname(mcfg), exist_ok=True)
+        with open(mcfg, "wb") as f:
+            f.write(b"MCFG_OK" * 200)
+        assert resolve_path("/readonly/firmware/modem_pr/so/549_0_0.mbn", False, fw, rw) == mcfg
+        assert resolve_path("/readonly/vendor/firmware_mnt/image/modem_pr/so/549_0_0.mbn", False, fw, rw) == mcfg
+        wr = resolve_path("/readwrite/mcfg.tmp", True, fw, rw)
+        assert wr and wr.startswith(rw)
+
+    pkt = b"\x00\x01/readonly/firmware/modem_pr/so/549_0_0.mbn\x00octet\x00blksize\x007168\x00tsize\x000\x00wsize\x004\x00timeoutms\x002000\x00rsize\x001400\x00seek\x000\x00"
+    parsed = parse_rrq_wrq(pkt)
+    assert parsed is not None
+    fn, mode_s, opts, do_oack = parsed
+    assert fn == "/readonly/firmware/modem_pr/so/549_0_0.mbn" and mode_s == "octet" and do_oack
+    assert opts["blksize"] == 7168 and opts["wsize"] == 4 and opts["rsize"] == 1400 and opts["seek"] == 0
+    oack = build_oack(opts["blksize"], opts["timeoutms"], 1400, opts["wsize"], opts["rsize"], opts["seek"])
+    assert oack.startswith(b"\x00\x06blksize\x007168\x00timeoutms\x002000\x00tsize\x001400\x00wsize\x004\x00rsize\x001400\x00seek\x000\x00")
+    raw_sq = struct.pack(SOCKADDR_QRTR_FMT, 42, 1, 16384)
+    assert len(raw_sq) == 12 and raw_sq.hex() == "2a0000000100000000400000"
+    print("tqftpserv-v3 self-test: PASS")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Qualcomm QRTR TFTP Server (supports -v 3 for SDX55M)")
+    ap.add_argument("-d", action="store_true", help="Enable debug logging")
+    ap.add_argument("-v", type=int, default=3, help="QRTR service 4096 version to publish (default: 3)")
+    ap.add_argument("--self-test", action="store_true", help="Run protocol and path translation self-tests")
+    args = ap.parse_args()
+    if args.self_test:
+        _self_test()
+        return 0
+    return serve(args.v, args.d)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

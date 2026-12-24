@@ -29,8 +29,11 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
     def test_python_scripts_ast_valid(self) -> None:
         for py in [
             ROOT / "overlay" / "usr" / "local" / "bin" / "munch-dashboard.py",
+            ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-modem-daemon.py",
+            ROOT / "overlay" / "usr" / "local" / "sbin" / "tqftpserv-v3",
             ROOT / "scripts" / "pack_local_firmware.py",
         ]:
+            self.assertNotIn(b"\r", py.read_bytes(), f"CRLF detected in {py.relative_to(ROOT)}")
             tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
             self.assertIsNotNone(tree)
 
@@ -83,6 +86,10 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
         self.assertIn("qcom/sm8250-xiaomi-munch.dtb", wf)
         self.assertIn("build_uefi_and_efi_super.sh", wf)
         self.assertIn("build_modem_tools.sh", wf)
+        modem_ctl = (ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-modem-ctl.sh").read_text(encoding="utf-8")
+        self.assertIn("raw 42 0x004e 01:01000000", modem_ctl)
+        self.assertIn("munch-modem-daemon.py", modem_ctl)
+        self.assertIn('APN="3GNET"', modem_ctl)
 
     def test_bootimg_v3_header_layout(self) -> None:
         hdr = struct.pack("<8s9I1536s", b"ANDROID!", 1234, 56, 0x1A000193, 1580, 0, 0, 0, 0, 3, b"")

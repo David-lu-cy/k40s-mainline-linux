@@ -6,6 +6,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import select
 import socket
 import subprocess
@@ -25,6 +26,7 @@ class ScreenGuard:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.always_on = False
+        self.flipped = False
         self.timeout_sec = 45
         self.target_pct = 35
         self.is_awake = True
@@ -58,9 +60,6 @@ class ScreenGuard:
             if pct > 0 and raw == 0:
                 raw = 1
             self._write_sysfs(self.bl_dir / "brightness", str(raw))
-        fb_blank = Path("/sys/class/graphics/fb0/blank")
-        if fb_blank.exists():
-            self._write_sysfs(fb_blank, "0" if pct > 0 else "1")
 
     def touch_wake(self) -> None:
         with self.lock:
@@ -69,10 +68,18 @@ class ScreenGuard:
                 self.is_awake = True
                 self.apply_brightness(self.target_pct)
 
-    def set_state(self, always_on: bool | None = None, pct: int | None = None, sleep_now: bool = False) -> dict:
+    def set_state(
+        self,
+        always_on: bool | None = None,
+        pct: int | None = None,
+        sleep_now: bool = False,
+        flipped: bool | None = None,
+    ) -> dict:
         with self.lock:
             if always_on is not None:
                 self.always_on = bool(always_on)
+            if flipped is not None:
+                self.flipped = bool(flipped)
             if pct is not None:
                 self.target_pct = max(5, min(100, int(pct)))
             if sleep_now:
@@ -89,6 +96,7 @@ class ScreenGuard:
         rem = max(0, int(self.timeout_sec - (time.monotonic() - self.last_active)))
         return {
             "always_on": self.always_on,
+            "flipped": self.flipped,
             "brightness_pct": self.target_pct,
             "awake": self.is_awake,
             "sleep_in_sec": None if self.always_on else rem,
@@ -267,6 +275,7 @@ class MetricsCollector:
                         .strip()
                         or "在线"
                     )
+                    m_txt = re.sub(r"\b(460-0?1)\s+[^\s,]*\?[^\s,]*", r"\1 中国联通", m_txt)
                 except Exception:
                     m_txt = "5G/4G 模块已就绪"
             self.cached_modem = (now, m_txt)
@@ -279,7 +288,7 @@ class MetricsCollector:
             "interfaces": {
                 k: {"rates": rates.get(k, {"rx_kbps": 0.0, "tx_kbps": 0.0}), "ips": self.cached_ips[1].get(k, [])}
                 for k in sorted(cur.keys())
-                if k.startswith(("wlan", "rmnet", "wwan", "usb", "eth", "en"))
+                if k.startswith(("wl", "rmnet", "wwan", "mhi", "usb", "eth", "en"))
             },
             "modem": self.cached_modem[1],
         }
@@ -371,104 +380,163 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>K40S Mainline Server Dashboard</title>
+<title>K40S Mainline Server Landscape Cockpit</title>
 <style>
-  :root { --bg:#000000; --card:#0a0d12; --line:#1b2330; --fg:#e8eef7; --sub:#7d8da6; --acc:#00e5ff; --ok:#00e676; --warn:#ffb300; }
+  :root { --bg:#000000; --card:#090c11; --line:#1a2332; --fg:#eaf0f8; --sub:#7d8ea8; --acc:#00e5ff; --ok:#00e676; --warn:#ffb300; }
   * { box-sizing:border-box; margin:0; padding:0; user-select:none; -webkit-tap-highlight-color:transparent; }
-  body { background:var(--bg); color:var(--fg); font-family:system-ui,-apple-system,"Noto Sans CJK SC",sans-serif; overflow-x:hidden; padding:14px; }
-  #orbit { transition:transform 1.2s ease; }
-  .top { display:flex; justify-content:space-between; align-items:center; padding-bottom:10px; border-bottom:1px solid var(--line); margin-bottom:12px; }
-  .title { font-size:18px; font-weight:700; letter-spacing:0.5px; }
-  .badge { font-size:12px; color:var(--ok); background:#002915; padding:4px 9px; border-radius:99px; border:1px solid #005c30; }
-  .tabs { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px; }
-  .tab { background:var(--card); border:1px solid var(--line); color:var(--sub); padding:10px; border-radius:10px; text-align:center; font-weight:600; font-size:14px; }
+  html, body { width:100%; height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,-apple-system,"Noto Sans CJK SC",sans-serif; overflow:hidden; }
+  /* Auto-rotate 90deg into 20:9 widescreen landscape when displayed on portrait phone panel */
+  #stage { width:100vw; height:100vh; display:flex; flex-direction:column; padding:10px 16px; }
+  @media (orientation: portrait) {
+    #stage {
+      position:fixed;
+      top:0;
+      left:100vw;
+      width:100vh;
+      height:100vw;
+      transform-origin:0 0;
+      transform:rotate(90deg);
+    }
+    #stage.flip {
+      top:100vh;
+      left:0;
+      transform:rotate(-90deg);
+    }
+  }
+  @media (orientation: landscape) {
+    #stage.flip { transform:rotate(180deg); }
+  }
+  #orbit { width:100%; height:100%; display:flex; flex-direction:column; justify-content:space-between; gap:8px; transition:transform 1.2s ease; }
+  .top { display:flex; justify-content:space-between; align-items:center; gap:10px; padding-bottom:6px; border-bottom:1px solid var(--line); }
+  .brand { display:flex; align-items:baseline; gap:10px; }
+  .title { font-size:18px; font-weight:700; letter-spacing:0.4px; }
+  .meta { font-size:12px; color:var(--sub); }
+  .top-right { display:flex; align-items:center; gap:8px; }
+  .tabs { display:flex; gap:6px; }
+  .tab { background:var(--card); border:1px solid var(--line); color:var(--sub); padding:6px 12px; border-radius:9px; font-weight:600; font-size:13px; }
   .tab.active { border-color:var(--acc); color:var(--acc); background:#041821; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:10px; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:13px; }
-  .lbl { font-size:12px; color:var(--sub); display:flex; justify-content:space-between; margin-bottom:6px; }
-  .big { font-size:26px; font-weight:700; font-variant-numeric:tabular-nums; }
-  .bar { height:7px; background:#141a24; border-radius:6px; overflow:hidden; margin-top:8px; }
+  .badge { font-size:12px; color:var(--ok); background:#002613; padding:5px 10px; border-radius:99px; border:1px solid #005c30; white-space:nowrap; }
+  .badge.cell { color:var(--acc); background:#031b26; border-color:#07475e; }
+  .pane { flex:1; min-height:0; display:grid; gap:10px; }
+  #p0 { grid-template-columns:1fr 1fr 1fr 1.45fr; }
+  #p1 { grid-template-columns:1fr 1.15fr 1.15fr; }
+  .hidden { display:none !important; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:13px; padding:11px 13px; display:flex; flex-direction:column; justify-content:space-between; min-height:0; overflow:hidden; }
+  .lbl { font-size:12px; color:var(--sub); display:flex; justify-content:space-between; align-items:center; gap:6px; }
+  .big { font-size:27px; font-weight:700; font-variant-numeric:tabular-nums; margin:4px 0; }
+  .substat { font-size:12px; color:var(--sub); }
+  .bar { height:7px; background:#141b26; border-radius:6px; overflow:hidden; margin-top:6px; }
   .fill { height:100%; background:linear-gradient(90deg,var(--acc),var(--ok)); transition:width 0.4s; }
-  .ips { font-size:12px; color:var(--sub); margin-top:6px; line-height:1.5; word-break:break-all; font-family:monospace; }
-  svg { width:100%; height:64px; margin-top:6px; background:#05070a; border-radius:8px; }
-  .ctrl { display:flex; gap:8px; align-items:center; margin-top:12px; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:10px 12px; }
-  .btn { background:#101824; color:var(--fg); border:1px solid var(--line); border-radius:10px; padding:9px 12px; font-size:13px; font-weight:600; white-space:nowrap; }
-  .btn.on { border-color:var(--warn); color:var(--warn); }
-  input[type=range] { flex:1; accent-color:var(--acc); }
-  .hidden { display:none; }
-  .row { display:flex; justify-content:space-between; padding:7px 0; border-bottom:1px solid #121822; font-size:13px; }
+  svg { width:100%; height:54px; margin:4px 0; background:#05070a; border-radius:7px; flex-shrink:0; }
+  .ips { font-size:11px; color:var(--sub); line-height:1.4; word-break:break-all; font-family:monospace; overflow-y:auto; max-height:56px; }
+  .scroll-list { flex:1; overflow-y:auto; margin-top:6px; font-size:12px; color:var(--sub); }
+  .ctrl { display:flex; justify-content:space-between; align-items:center; gap:8px; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:7px 11px; }
+  .btn-group { display:flex; align-items:center; gap:6px; }
+  .btn { background:#101824; color:var(--fg); border:1px solid var(--line); border-radius:9px; padding:7px 11px; font-size:12px; font-weight:600; white-space:nowrap; }
+  .btn:active { background:#1a293d; }
+  .btn.on { border-color:var(--warn); color:var(--warn); background:#1f1603; }
+  .br-pill { font-size:12px; color:var(--acc); min-width:68px; text-align:center; font-variant-numeric:tabular-nums; font-weight:600; }
+  .row { display:flex; justify-content:space-between; gap:8px; padding:5px 0; border-bottom:1px solid #121822; font-size:12px; }
   .row:last-child { border-bottom:none; }
 </style>
 </head>
 <body>
-<div id="orbit">
-  <div class="top">
-    <div>
-      <div class="title" id="host">k40s-linux</div>
-      <div style="font-size:12px;color:var(--sub)" id="up">Linux 7.4 Mainline · Uptime 0h</div>
-    </div>
-    <div class="badge" id="bat">--%</div>
-  </div>
-
-  <div class="tabs">
-    <div class="tab active" onclick="showTab(0)">主机与三网监控</div>
-    <div class="tab" onclick="showTab(1)">容器 · 短信 · 自定义</div>
-  </div>
-
-  <div id="p0" class="grid">
-    <div class="card">
-      <div class="lbl"><span>骁龙 870 CPU (8 核)</span><span id="ctemp">-- °C</span></div>
-      <div class="big"><span id="cpct">0</span>% <span style="font-size:14px;color:var(--sub)" id="cghz">0.0 GHz</span></div>
-      <div class="bar"><div class="fill" id="cbar" style="width:0%"></div></div>
+<div id="stage">
+  <div id="orbit">
+    <div class="top">
+      <div class="brand">
+        <div class="title" id="host">k40s-linux</div>
+        <div class="meta" id="up">Linux 7.4 Mainline · Uptime 0h</div>
+      </div>
+      <div class="top-right">
+        <div class="tabs">
+          <div class="tab active" onclick="showTab(0)">总览仪表盘</div>
+          <div class="tab" onclick="showTab(1)">容器 · 短信 · 扩展</div>
+        </div>
+        <div class="badge cell" id="modem">5G 待机</div>
+        <div class="badge" id="bat">--%</div>
+      </div>
     </div>
 
-    <div class="card">
-      <div class="lbl"><span>内存 / ZSTD-ZRAM</span><span id="swap">Swap 0G</span></div>
-      <div class="big"><span id="mused">0</span> <span style="font-size:14px;color:var(--sub)">/ <span id="mtot">0</span> GiB</span></div>
-      <div class="bar"><div class="fill" id="mbar" style="width:0%"></div></div>
+    <div id="p0" class="pane">
+      <div class="card">
+        <div class="lbl"><span>骁龙 870 CPU</span><span id="ctemp">-- °C</span></div>
+        <div>
+          <div class="big"><span id="cpct">0</span>%</div>
+          <div class="substat">最高主频 <span id="cghz">0.00 GHz</span> · 8 核 Kryo 585</div>
+        </div>
+        <div class="bar"><div class="fill" id="cbar" style="width:0%"></div></div>
+      </div>
+
+      <div class="card">
+        <div class="lbl"><span>内存 / ZRAM</span><span id="mpct">0%</span></div>
+        <div>
+          <div class="big"><span id="mused">0</span> <span style="font-size:14px;color:var(--sub)">/ <span id="mtot">0</span>G</span></div>
+          <div class="substat" id="swap">ZSTD-ZRAM 0 / 2.0 GiB</div>
+        </div>
+        <div class="bar"><div class="fill" id="mbar" style="width:0%"></div></div>
+      </div>
+
+      <div class="card">
+        <div class="lbl"><span>UFS 3.1 全盘 (/)</span><span id="dpct">0%</span></div>
+        <div>
+          <div class="big"><span id="dused">0</span> <span style="font-size:14px;color:var(--sub)">/ <span id="dtot">0</span>G</span></div>
+          <div class="substat" id="dfree">剩余可用 -- GiB</div>
+        </div>
+        <div class="bar"><div class="fill" id="dbar" style="width:0%"></div></div>
+      </div>
+
+      <div class="card">
+        <div class="lbl">
+          <span>实时网速</span>
+          <span>↓ <b id="rx" style="color:var(--ok)">0 KB/s</b> &nbsp; ↑ <b id="tx" style="color:var(--acc)">0 KB/s</b></span>
+        </div>
+        <svg viewBox="0 0 240 54" preserveAspectRatio="none">
+          <polyline id="rxline" fill="none" stroke="#00e676" stroke-width="2" points=""/>
+          <polyline id="txline" fill="none" stroke="#00e5ff" stroke-width="1.6" points=""/>
+        </svg>
+        <div class="ips" id="ips">正在读取三网 IP...</div>
+      </div>
     </div>
 
-    <div class="card">
-      <div class="lbl"><span>UFS 3.1 全盘存储 (/)</span><span id="dpct">0%</span></div>
-      <div class="big"><span id="dused">0</span> <span style="font-size:14px;color:var(--sub)">/ <span id="dtot">0</span> GiB</span></div>
-      <div class="bar"><div class="fill" id="dbar" style="width:0%"></div></div>
+    <div id="p1" class="pane hidden">
+      <div class="card">
+        <div class="lbl"><span>Docker 容器</span><span id="dcnt">0</span></div>
+        <div class="scroll-list" id="dlist">未检测到运行中的容器</div>
+      </div>
+      <div class="card">
+        <div class="lbl"><span>联通 SIM 短信收件箱</span></div>
+        <div class="scroll-list" id="slist">暂无新短信</div>
+      </div>
+      <div class="card">
+        <div class="lbl"><span>自定义参数 (/api/custom)</span></div>
+        <div class="scroll-list" id="clist">可通过 POST /api/custom 推送指标</div>
+      </div>
     </div>
 
-    <div class="card">
-      <div class="lbl"><span>实时网络吞吐 (↓ RX / ↑ TX)</span><span id="modem">5G 待机</span></div>
-      <div class="big" style="font-size:20px">↓ <span id="rx" style="color:var(--ok)">0 KB/s</span> &nbsp; ↑ <span id="tx" style="color:var(--acc)">0 KB/s</span></div>
-      <svg viewBox="0 0 240 60" preserveAspectRatio="none">
-        <polyline id="rxline" fill="none" stroke="#00e676" stroke-width="2" points=""/>
-        <polyline id="txline" fill="none" stroke="#00e5ff" stroke-width="1.6" points=""/>
-      </svg>
-      <div class="ips" id="ips">正在获取接口 IP...</div>
+    <div class="ctrl">
+      <div class="btn-group">
+        <button class="btn" id="aobtn" onclick="toggleAO()">45s 自动息屏</button>
+        <button class="btn" onclick="flipScreen()">↻ 翻转 180°</button>
+      </div>
+      <div class="btn-group">
+        <button class="btn" onclick="stepBr(-15)">亮度 -</button>
+        <span class="br-pill" id="brlbl">☀️ 35%</span>
+        <button class="btn" onclick="stepBr(15)">亮度 +</button>
+      </div>
+      <div class="btn-group">
+        <button class="btn" onclick="sleepNow()">立即息屏</button>
+      </div>
     </div>
-  </div>
-
-  <div id="p1" class="grid hidden">
-    <div class="card">
-      <div class="lbl"><span>Docker 运行容器</span><span id="dcnt">0</span></div>
-      <div id="dlist" style="font-size:13px;color:var(--sub)">未检测到运行中的容器</div>
-    </div>
-    <div class="card">
-      <div class="lbl"><span>自定义监控参数 (/etc/munch-dashboard/custom.json)</span></div>
-      <div id="clist" style="font-size:13px;color:var(--sub)">可通过 POST /api/custom 推送任意指标</div>
-    </div>
-    <div class="card">
-      <div class="lbl"><span>联通 SIM 短信收件箱</span></div>
-      <div id="slist" style="font-size:13px;color:var(--sub)">暂无新短信</div>
-    </div>
-  </div>
-
-  <div class="ctrl">
-    <button class="btn" id="aobtn" onclick="toggleAO()">45s 息屏</button>
-    <input type="range" min="5" max="100" value="35" id="br" onchange="setBr(this.value)">
-    <button class="btn" onclick="sleepNow()">息屏</button>
   </div>
 </div>
 
 <script>
-let alwaysOn = false, rxHist = Array(40).fill(0), txHist = Array(40).fill(0);
+let alwaysOn = false, curBr = 35, flipped = localStorage.getItem('munch_flip') === '1';
+let rxHist = Array(44).fill(0), txHist = Array(44).fill(0);
+function applyFlip() { document.getElementById('stage').classList.toggle('flip', flipped); }
+applyFlip();
+
 function fmtRate(k) { return k >= 1024 ? (k/1024).toFixed(2)+' MB/s' : k.toFixed(1)+' KB/s'; }
 function showTab(idx) {
   document.getElementById('p0').classList.toggle('hidden', idx!==0);
@@ -477,14 +545,27 @@ function showTab(idx) {
   pingWake();
 }
 function poly(arr, maxV) {
-  return arr.map((v,i)=>`${(i*240/39).toFixed(1)},${(58 - Math.min(54, (v/maxV)*54)).toFixed(1)}`).join(' ');
+  return arr.map((v,i)=>`${(i*240/(arr.length-1)).toFixed(1)},${(52 - Math.min(48, (v/maxV)*48)).toFixed(1)}`).join(' ');
 }
 async function postScreen(body) {
-  await fetch('/api/screen',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  try {
+    const r = await fetch('/api/screen',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    return await r.json();
+  } catch (e) { return null; }
 }
 function pingWake() { postScreen({}); }
 function toggleAO() { alwaysOn = !alwaysOn; postScreen({always_on: alwaysOn}); }
-function setBr(v) { postScreen({pct: Number(v)}); }
+function stepBr(delta) {
+  curBr = Math.max(5, Math.min(100, curBr + delta));
+  document.getElementById('brlbl').textContent = `☀️ ${curBr}%`;
+  postScreen({pct: curBr});
+}
+function flipScreen() {
+  flipped = !flipped;
+  localStorage.setItem('munch_flip', flipped ? '1' : '0');
+  applyFlip();
+  postScreen({flipped: flipped});
+}
 function sleepNow() { postScreen({sleep_now: true}); }
 document.addEventListener('pointerdown', () => { pingWake(); }, {passive:true});
 
@@ -493,23 +574,28 @@ async function tick() {
     const r = await fetch('/api/stats');
     const d = await r.json();
     document.getElementById('host').textContent = d.host;
-    document.getElementById('up').textContent = `Linux 7.4 Mainline · 运行 ${d.uptime_hr} 小时` + (d.screen.sleep_in_sec!==null ? ` · ${d.screen.sleep_in_sec}s 后息屏` : ' · 常亮');
-    document.getElementById('bat').textContent = `⚡ ${d.bat.pct}% (${d.bat.status} ${d.bat.temp_c}°C)`;
+    document.getElementById('up').textContent = `Linux 7.4 · 运行 ${d.uptime_hr}h` + (d.screen.sleep_in_sec!==null ? ` · ${d.screen.sleep_in_sec}s 息屏` : ' · 常亮');
+    document.getElementById('bat').textContent = `⚡ ${d.bat.pct}% (${d.bat.temp_c}°C)`;
+    document.getElementById('modem').textContent = d.net.modem;
     document.getElementById('cpct').textContent = d.cpu.pct;
     document.getElementById('cghz').textContent = `${d.cpu.ghz} GHz`;
     document.getElementById('ctemp').textContent = `${d.cpu.temp_c} °C`;
     document.getElementById('cbar').style.width = `${Math.min(100,d.cpu.pct)}%`;
+
     document.getElementById('mused').textContent = d.mem.used_gb;
     document.getElementById('mtot').textContent = d.mem.total_gb;
-    document.getElementById('swap').textContent = `ZRAM ${d.mem.swap_used_gb}/${d.mem.swap_total_gb}G`;
+    document.getElementById('mpct').textContent = `${d.mem.pct}%`;
+    document.getElementById('swap').textContent = `ZRAM ${d.mem.swap_used_gb} / ${d.mem.swap_total_gb} GiB`;
     document.getElementById('mbar').style.width = `${d.mem.pct}%`;
+
     document.getElementById('dused').textContent = d.disk.used_gb;
     document.getElementById('dtot').textContent = d.disk.total_gb;
     document.getElementById('dpct').textContent = `${d.disk.pct}%`;
+    document.getElementById('dfree').textContent = `可用 ${(d.disk.total_gb - d.disk.used_gb).toFixed(1)} GiB`;
     document.getElementById('dbar').style.width = `${d.disk.pct}%`;
+
     document.getElementById('rx').textContent = fmtRate(d.net.total_rx_kbps);
     document.getElementById('tx').textContent = fmtRate(d.net.total_tx_kbps);
-    document.getElementById('modem').textContent = d.net.modem;
 
     rxHist.push(d.net.total_rx_kbps); rxHist.shift();
     txHist.push(d.net.total_tx_kbps); txHist.shift();
@@ -521,11 +607,13 @@ async function tick() {
     for (const [ifc, info] of Object.entries(d.net.interfaces)) {
       if (info.ips && info.ips.length) ipLines.push(`${ifc}: ${info.ips.join(' | ')}`);
     }
-    document.getElementById('ips').innerHTML = ipLines.length ? ipLines.join('<br>') : '无活动局域网/公网 IP (USB 救援: 172.16.42.1)';
+    document.getElementById('ips').innerHTML = ipLines.length ? ipLines.join('<br>') : '无活动 IP';
 
     alwaysOn = d.screen.always_on;
+    curBr = d.screen.brightness_pct;
+    document.getElementById('brlbl').textContent = `☀️ ${curBr}%`;
     const btn = document.getElementById('aobtn');
-    btn.textContent = alwaysOn ? '常亮已锁' : '45s 息屏';
+    btn.textContent = alwaysOn ? '常亮已锁' : '45s 自动息屏';
     btn.classList.toggle('on', alwaysOn);
 
     document.getElementById('dcnt').textContent = d.docker.length;
@@ -588,6 +676,7 @@ class Handler(BaseHTTPRequestHandler):
                 always_on=body.get("always_on"),
                 pct=body.get("pct"),
                 sleep_now=bool(body.get("sleep_now", False)),
+                flipped=body.get("flipped"),
             )
             self._send_json(st)
         elif self.path.startswith("/api/custom"):
@@ -601,7 +690,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     GUARD.run_loops()
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    class DualStackServer(ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+        def server_bind(self):
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            super().server_bind()
+    srv = DualStackServer(("::", PORT), Handler)
     print(f"munch-dashboard listening on 0.0.0.0:{PORT}", flush=True)
     srv.serve_forever()
 

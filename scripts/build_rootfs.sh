@@ -60,11 +60,22 @@ fi
 sudo cp -f "$MODEM_BINS_DIR"/* "$MNT/usr/local/sbin/"
 sudo cp -f "$REPO_ROOT/overlay/usr/local/bin/munch-dashboard.py" "$MNT/usr/local/bin/munch-dashboard.py"
 sudo cp -f "$REPO_ROOT/overlay/usr/local/sbin/munch-modem-ctl.sh" "$MNT/usr/local/sbin/munch-modem-ctl.sh"
+sudo cp -f "$REPO_ROOT/overlay/usr/local/sbin/munch-modem-daemon.py" "$MNT/usr/local/sbin/munch-modem-daemon.py"
+sudo cp -f "$REPO_ROOT/overlay/usr/local/sbin/tqftpserv-v3" "$MNT/usr/local/sbin/tqftpserv-v3"
 sudo chmod 0755 "$MNT/usr/local/bin/munch-dashboard.py" "$MNT/usr/local/sbin/"*
+
+sudo mkdir -p "$MNT/etc/modprobe.d" "$MNT/etc/modules-load.d"
+echo "options mhi_pci_generic sdx55_flashless=1" | sudo tee "$MNT/etc/modprobe.d/sdx55m.conf" >/dev/null
+cat <<'EOF' | sudo tee "$MNT/etc/modules-load.d/sdx55m-qrtr.conf" >/dev/null
+qrtr
+qrtr_mhi
+mhi_net
+rmnet
+EOF
 
 cat <<'EOF' | sudo tee "$MNT/etc/munch-modem.conf" >/dev/null
 # Pre-configured with China Unicom 5G SA parameters captured on Redmi K40S
-APN="3gnet"
+APN="3GNET"
 MTU="1400"
 MUX_ID="8"
 SIM_SLOT="auto"
@@ -73,7 +84,7 @@ EOF
 cat <<'EOF' | sudo tee "$MNT/etc/munch-dashboard/custom.json" >/dev/null
 [
   {"label": "引导与存储", "value": "UEFI + UFS 3.1", "sub": "原生裸分区直挂"},
-  {"label": "蜂窝配置", "value": "中国联通 3gnet", "sub": "IPV4V6 · MTU 1400"}
+  {"label": "蜂窝配置", "value": "中国联通 3GNET", "sub": "5G SA 双栈 · SMS-over-IMS"}
 ]
 EOF
 
@@ -124,6 +135,7 @@ cat <<'EOF' | sudo tee "$MNT/usr/local/sbin/munch-kiosk-launch.sh" >/dev/null
 set -eu
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/munch-kiosk}"
 export WLR_LIBINPUT_NO_DEVICES=1
+export WLR_NO_HARDWARE_CURSORS=1
 
 # Wait up to 12s for Adreno 650 hardware render node (after msm replaces simpledrm)
 i=0
@@ -146,7 +158,7 @@ while [ "$j" -lt 30 ]; do
 done
 
 if command -v cog >/dev/null 2>&1; then
-  exec cage -s -- cog --platform=wl http://127.0.0.1:8090
+  exec cage -s -- /bin/sh -c 'cog --platform=wl http://127.0.0.1:8090 || cog --platform=wayland http://127.0.0.1:8090 || cog http://127.0.0.1:8090'
 elif command -v chromium >/dev/null 2>&1; then
   exec cage -s -- chromium --kiosk --noerrdialogs --disable-infobars --ozone-platform=wayland http://127.0.0.1:8090
 fi
@@ -241,17 +253,69 @@ RestartSec=4
 WantedBy=multi-user.target
 EOF
 
+cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-usb-dhcp.service" >/dev/null
+[Unit]
+Description=Redmi K40S USB NCM DHCPv4 Server (172.16.42.10-50)
+After=munch-usb-gadget.service
+Requires=munch-usb-gadget.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'ip link set usb0 up && ip addr replace 172.16.42.1/24 dev usb0'
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --port=0 --interface=usb0 --bind-dynamic --dhcp-range=172.16.42.10,172.16.42.50,255.255.255.0,12h --dhcp-option=3 --dhcp-option=6 --pid-file=/run/dnsmasq-usb0.pid
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-tqftpserv-v3.service" >/dev/null
+[Unit]
+Description=Redmi K40S QRTR TFTP v3 Server for Snapdragon X55 (service 4096 v3)
+After=qrtr-ns.service
+Wants=qrtr-ns.service
+Before=munch-modem.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/tqftpserv-v3 -d -v 3
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-modem-poweroff.service" >/dev/null
+[Unit]
+Description=Cleanly power down SDX55M before host reboot/shutdown
+DefaultDependencies=no
+Before=shutdown.target reboot.target halt.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/munch-modem-ctl.sh poweroff
+TimeoutStopSec=6
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 cat <<'EOF' | sudo tee "$MNT/etc/systemd/system/munch-modem.service" >/dev/null
 [Unit]
 Description=Redmi K40S Snapdragon X55 (SDX55M) 5G/4G Data & SMS Service (Read-Only EFS)
-After=network.target qrtr-ns.service pd-mapper.service
+After=network.target qrtr-ns.service pd-mapper.service tqftpserv.service munch-tqftpserv-v3.service
+Wants=qrtr-ns.service pd-mapper.service munch-tqftpserv-v3.service
 
 [Service]
 Type=simple
 ExecStart=/usr/local/sbin/munch-modem-ctl.sh start
 ExecStop=/usr/local/sbin/munch-modem-ctl.sh stop
 TimeoutStopSec=10
-Restart=on-failure
+Restart=always
 RestartSec=10
 
 [Install]
@@ -323,6 +387,12 @@ echo "root:linux" | chpasswd
 echo "linux ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-linux-nopasswd
 chmod 0440 /etc/sudoers.d/90-linux-nopasswd
 
+mkdir -p /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/10-fast.conf <<'EOF'
+UseDNS no
+GSSAPIAuthentication no
+EOF
+
 cat > /etc/nftables.conf <<'EOF'
 #!/usr/sbin/nft -f
 flush ruleset
@@ -335,9 +405,8 @@ table inet filter {
     ct state established,related accept
     ip protocol icmp accept
     ip6 nexthdr ipv6-icmp accept
-    tcp dport 22 accept
-    ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 8090 accept
-    ip6 saddr fe80::/10 tcp dport 8090 accept
+    ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport { 22, 8090 } accept
+    ip6 saddr { fe80::/10, fc00::/7 } tcp dport { 22, 8090 } accept
   }
   chain forward {
     type filter hook forward priority filter; policy accept;
@@ -348,27 +417,9 @@ table inet filter {
 }
 EOF
 
-mkdir -p /etc/NetworkManager/system-connections
-cat > /etc/NetworkManager/system-connections/usb0-shared.nmconnection <<'EOF'
-[connection]
-id=usb0-shared
-type=ethernet
-interface-name=usb0
-autoconnect=true
-
-[ipv4]
-method=shared
-address1=172.16.42.1/24
-
-[ipv6]
-method=ignore
-EOF
-chmod 0600 /etc/NetworkManager/system-connections/usb0-shared.nmconnection
-
 systemctl enable ssh.service 2>/dev/null || systemctl enable sshd.service 2>/dev/null || true
 systemctl enable NetworkManager.service nftables.service
-systemctl enable munch-growfs.service munch-zram.service munch-usb-gadget.service munch-dashboard.service
-# munch-modem.service is pre-installed and ready ('sudo systemctl enable --now munch-modem')
+systemctl enable munch-growfs.service munch-zram.service munch-usb-gadget.service munch-usb-dhcp.service munch-dashboard.service munch-tqftpserv-v3.service munch-modem-poweroff.service munch-modem.service
 
 for kver_dir in /lib/modules/*; do
   [[ -d "$kver_dir" ]] && depmod -a "$(basename "$kver_dir")" || true

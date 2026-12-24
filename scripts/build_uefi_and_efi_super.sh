@@ -108,7 +108,11 @@ sudo mkdir -p "$STAGE/efi_mnt/EFI/BOOT" "$STAGE/efi_mnt/boot" "$STAGE/efi_mnt/au
 sudo cp -f "$STAGE/BOOTAA64.EFI" "$STAGE/efi_mnt/EFI/BOOT/BOOTAA64.EFI"
 sudo cp -f "$STAGE/grub.cfg" "$STAGE/efi_mnt/EFI/BOOT/grub.cfg"
 sudo cp -f "$KERNEL_IMAGE" "$STAGE/efi_mnt/boot/Image"
-sudo cp -f "$DTB_FILE" "$STAGE/efi_mnt/boot/sm8250-xiaomi-munch.dtb"
+# Patch DTB for verified USB NCM peripheral mode and SLPI crash-loop suppression
+dtc -I dtb -O dtb -p 1024 "$DTB_FILE" -o "$STAGE/munch-patched.dtb"
+fdtput -t s "$STAGE/munch-patched.dtb" /soc@0/usb@a6f8800/usb@a600000 dr_mode peripheral
+fdtput -t s "$STAGE/munch-patched.dtb" /soc@0/remoteproc@5c00000 status fail
+sudo cp -f "$STAGE/munch-patched.dtb" "$STAGE/efi_mnt/boot/sm8250-xiaomi-munch.dtb"
 sudo cp -f "$INITRAMFS_FILE" "$STAGE/efi_mnt/boot/initramfs.cpio.gz"
 sudo sync
 sudo umount "$STAGE/efi_mnt"

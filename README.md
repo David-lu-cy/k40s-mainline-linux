@@ -3,8 +3,8 @@
 专为 **Redmi K40S (`munch`, 骁龙 870 / 256GB UFS 3.1)** 定制的高性能精简主线 Linux 构建工程：
 - **内核**：[`olzhas0986/linux`](https://github.com/olzhas0986/linux) (`munch` 分支 **Linux 7.4** + `munch_defconfig` + **BORE 低延迟调度器** + **MGLRU** + **ZSTD-ZRAM**)，原生驱动 K40S 的 `L11R` 120Hz OLED 屏、Adreno 650 GPU、`FT3658U` 触控、`QCA6390` Wi-Fi 6 + 蓝牙、双 `TFA9874` 扬声器、`bq27z561` 电量计及 `DRM_UDL` DisplayLink 外屏。
 - **零折损裸分区存储架构**：不修改危险的 GPT 分区表，直接将原 `super` 分区 (`4096` 扇区 FAT32) 作为 **EDK2 UEFI + GRUB** `/boot` 引导区，将整块 **`userdata` (224.8 GiB)** 作为 **100% 原生裸 UFS 3.1 `ext4` 根分区 `/`**（无 `/dev/loop0` 回环性能损耗，首次开机 2 秒在线扩容占满全盘）。
-- **极简 OLED 触控防烧屏仪表盘（形态 A）**：摒弃臃肿桌面浏览器，采用 `Cage` + `Cog (WPE WebKit GPU 加速)` + 零依赖 Python 采集守护进程（常驻内存 ~11 MB，端口 `:8090`），默认 **45 秒自动物理熄灭背光 + 触屏/按键秒亮 + 60 秒像素微偏移**。
-- **联通 5G (`SDX55M`) 流量与短信支持**：交叉编译内置 `sdx55-boot` / `sdx55-qmi` / `rmnetctl`（硬件级 `blockdev --setro` 锁死 EFS/NV 只读 + 内存虚拟同步），预置中国联通 `3gnet` (`IPV4V6` + `MTU 1400` + 自动识别 SIM 卡槽 2) 与 `nftables` 公网 IPv6 防火墙。
+- **极简 OLED 触控防烧屏仪表盘（形态 A）**：摒弃臃肿桌面浏览器，采用 `Cage` + `Cog (WPE WebKit GPU 加速)` + 零依赖 Python 采集守护进程（常驻内存 ~11 MB，端口 `:8090`），默认适配 **20:9 横屏驾驶舱布局（支持 `↻ 翻转 180°` 与触控 1:1 映射）**、**45 秒自动物理熄灭背光 + 触屏/按键秒亮 + 60 秒像素微偏移**。
+- **联通 5G SA 双栈 + SMS-over-IMS (`SDX55M`)**：交叉编译内置 `sdx55-boot` / `sdx55-qmi` / `rmnetctl`（硬件级 `blockdev --setro` 锁死 EFS/NV 只读 + 内存虚拟同步），配合 **`tqftpserv-v3`（QRTR `4096 v3`）**、**`munch-modem-daemon.py`（QRTR `IMSD 770 v1` + `APN=3GNET` 共享 `mux 8` IPv4/IPv6 双栈 + 实时 QMI WMS `store-and-notify` 短信接收/应答/解码 + HTTP `Date` 校时）** 与双卡 **`DDS=1`** 自动切换，并启用 `nftables` 公网 IPv6/IPv4 防火墙。
 
 ---
 
@@ -51,7 +51,7 @@
    # 连接 Wi-Fi
    sudo nmcli dev wifi connect "<WiFi名称>" password "<WiFi密码>"
 
-   # 按需启用并开机自启联通 5G 数据流量 (默认 APN=3gnet, MTU=1400, 自动识别卡槽 2)
+   # 按需启用并开机自启联通 5G 数据流量与 SMS-over-IMS 短信 (默认 APN=3GNET, MTU=1400, 自动切换卡槽 2 + DDS=1)
    sudo systemctl enable --now munch-modem.service
    ```
 5. **自定义仪表盘卡片**：
