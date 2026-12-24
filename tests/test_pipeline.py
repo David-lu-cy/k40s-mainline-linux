@@ -115,6 +115,8 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
         self.assertEqual((magic, ei_class, e_machine), (b"\x7fELF", 2, 183))
         uefi_sh = (ROOT / "scripts" / "build_uefi_and_efi_super.sh").read_text(encoding="utf-8")
         self.assertIn("truncate -s 512M", uefi_sh)
+        self.assertIn("David-lu-cy/edk2-msm-munch", uefi_sh)
+        self.assertNotIn("0xSelenicDove/edk2-msm-munch/releases", uefi_sh)
         self.assertIn("mkfs.vfat -F 32 -S 4096 -s 1", uefi_sh)
 
 

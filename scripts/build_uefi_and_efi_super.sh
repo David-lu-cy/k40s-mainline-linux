@@ -18,14 +18,17 @@ cleanup_uefi() {
 trap cleanup_uefi EXIT
 
 echo "==> Building standalone BootShim (FD_BASE=0xCE000000, FD_SIZE=0x00700000) & fetching munch_UEFI.fd..."
-git clone --depth=1 https://github.com/0xSelenicDove/edk2-msm-munch.git "$STAGE/edk2-munch"
+# 12GB-unlocked UEFI fork (adds DDR 0x200000000-0x380000000 to munch memory map)
+EDK2_REPO="David-lu-cy/edk2-msm-munch"
+EDK2_TAG="munch-uefi-2992b3e3dbe9fa89575f37530539671a57f738c1"
+git clone --depth=1 "https://github.com/${EDK2_REPO}.git" "$STAGE/edk2-munch"
 make -C "$STAGE/edk2-munch/tools/BootShim" \
   CROSS_COMPILE=aarch64-linux-gnu- \
   UEFI_BASE=0xCE000000 \
   UEFI_SIZE=0x00700000 \
   BootShim.bin
 
-UEFI_ZIP_URL="https://github.com/0xSelenicDove/edk2-msm-munch/releases/download/munch-uefi-c5189007d8f73f1a09a884ec9d618f3ede54d64f/uefi-installer-munch.zip"
+UEFI_ZIP_URL="https://github.com/${EDK2_REPO}/releases/download/${EDK2_TAG}/uefi-installer-munch.zip"
 curl -fL --retry 3 -o "$STAGE/uefi-installer-munch.zip" "$UEFI_ZIP_URL"
 python3 - "$STAGE/uefi-installer-munch.zip" "$STAGE/munch_UEFI.fd" <<'PY'
 import sys, zipfile
