@@ -34,7 +34,13 @@ if [ "$HOST_MODE" -eq 1 ]; then
 fi
 
 sleep 1
-UDC="$(find /sys/class/udc -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | head -n1 || true)"
+UDC=""
+for u in /sys/class/udc/*; do
+  if [ -e "$u" ]; then
+    UDC="${u##*/}"
+    break
+  fi
+done
 [ -z "$UDC" ] && exit 0
 
 if [ ! -d "$GADGET" ]; then

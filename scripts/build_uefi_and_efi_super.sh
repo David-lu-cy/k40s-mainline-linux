@@ -112,14 +112,16 @@ menuentry "Redmi K40S USB Rescue Shell (172.16.42.1:23)" {
 }
 EOF
 
-# Embed a tiny chain-loader stub so live edits to /boot/EFI/BOOT/grub.cfg take effect immediately
+# Embed a chain-loader stub without unquoted parentheses so GRUB's parser loads /EFI/BOOT/grub.cfg cleanly
 cat > "$STAGE/grub-embed.cfg" <<'EOF'
 search --no-floppy --label MUNCHEFI --set=root
-if [ -f ($root)/EFI/BOOT/grub.cfg ]; then
-    configfile ($root)/EFI/BOOT/grub.cfg
+if [ -f /EFI/BOOT/grub.cfg ]; then
+    configfile /EFI/BOOT/grub.cfg
 fi
 EOF
 cat "$STAGE/grub.cfg" >> "$STAGE/grub-embed.cfg"
+grub-script-check "$STAGE/grub.cfg"
+grub-script-check "$STAGE/grub-embed.cfg"
 
 grub-mkstandalone \
   -O arm64-efi \
