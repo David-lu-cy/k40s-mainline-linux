@@ -1,0 +1,127 @@
+From c71c51606e93f21db2506ddf2988016c839675e6 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 16:39:14 +0500
+Subject: [PATCH] i2c: qcom-cci: Enable the supply of the bus
+
+The pull-up resistors of the bus can hang on the I/O supply of a camera
+sensor. Other devices on the bus, such as the driver of the lens, do not
+know this supply, and all transfers to them time out while the sensor is
+off.
+
+Enable the optional supply of a bus while the controller is in use.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/i2c/busses/i2c-qcom-cci.c | 54 +++++++++++++++++++++++++++++--
+ 1 file changed, 52 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-qcom-cci.c b/drivers/i2c/busses/i2c-qcom-cci.c
+index 476526b099c350..053ccae02e3f29 100644
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -12,6 +12,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pm_opp.h>
++#include <linux/regulator/consumer.h>
+ 
+ #define CCI_HW_VERSION				0x0
+ #define CCI_RESET_CMD				0x004
+@@ -634,11 +635,38 @@ static int cci_set_core_rate(struct cci *cci)
+ 	return 0;
+ }
+ 
++static void cci_disable_bus_regulators(struct cci *cci, int num)
++{
++	while (--num >= 0) {
++		if (cci->master[num].adap.bus_regulator)
++			regulator_disable(cci->master[num].adap.bus_regulator);
++	}
++}
++
++static int cci_enable_bus_regulators(struct cci *cci)
++{
++	int i, ret;
++
++	for (i = 0; i < cci->data->num_masters; i++) {
++		if (!cci->master[i].adap.bus_regulator)
++			continue;
++
++		ret = regulator_enable(cci->master[i].adap.bus_regulator);
++		if (ret) {
++			cci_disable_bus_regulators(cci, i);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
+ static int __maybe_unused cci_suspend_runtime(struct device *dev)
+ {
+ 	struct cci *cci = dev_get_drvdata(dev);
+ 
+ 	cci_disable_clocks(cci);
++	cci_disable_bus_regulators(cci, cci->data->num_masters);
+ 	return 0;
+ }
+ 
+@@ -647,10 +675,16 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
+ 	struct cci *cci = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	ret = cci_enable_clocks(cci);
++	ret = cci_enable_bus_regulators(cci);
+ 	if (ret)
+ 		return ret;
+ 
++	ret = cci_enable_clocks(cci);
++	if (ret) {
++		cci_disable_bus_regulators(cci, cci->data->num_masters);
++		return ret;
++	}
++
+ 	return cci_init(cci);
+ }
+ 
+@@ -721,6 +755,16 @@ static int cci_probe(struct platform_device *pdev)
+ 				master->mode = I2C_MODE_FAST_PLUS;
+ 		}
+ 
++		master->adap.bus_regulator =
++			devm_of_regulator_get_optional(dev, child, "vbus");
++		if (IS_ERR(master->adap.bus_regulator)) {
++			ret = PTR_ERR(master->adap.bus_regulator);
++			master->adap.bus_regulator = NULL;
++			if (ret != -ENODEV)
++				return dev_err_probe(dev, ret,
++						     "failed to get the bus regulator\n");
++		}
++
+ 		init_completion(&master->irq_complete);
+ 	}
+ 
+@@ -757,9 +801,13 @@ static int cci_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = cci_enable_bus_regulators(cci);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable the bus regulators\n");
++
+ 	ret = cci_enable_clocks(cci);
+ 	if (ret < 0)
+-		return ret;
++		goto disable_bus_regulators;
+ 
+ 	/* Interrupt */
+ 
+@@ -807,6 +855,8 @@ static int cci_probe(struct platform_device *pdev)
+ 	}
+ disable_clocks:
+ 	cci_disable_clocks(cci);
++disable_bus_regulators:
++	cci_disable_bus_regulators(cci, cci->data->num_masters);
+ 
+ 	return ret;
+ }

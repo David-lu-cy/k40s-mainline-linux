@@ -166,6 +166,16 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
         self.assertEqual(MODEM.clamp_mtu(65535, 1400), 1400)
         self.assertTrue(TFTP.sanitize_path("/readonly/firmware/modem_pr/so/549_0_0.mbn"))
         self.assertFalse(TFTP.sanitize_path("/readonly/../etc/shadow"))
+        mctl = (ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-modem-ctl.sh").read_text(encoding="utf-8")
+        self.assertIn("Card status:[[:space:]]*'?present'?", mctl)
+        sample_qmicli = "  Physical slot 1:\n     Card status: absent\n  Physical slot 2:\n     Card status: present\n"
+        self.assertIsNotNone(re.search(r"Card status:\s*'?present'?", sample_qmicli, re.I))
+        # Verify anchored PLMN regex does not misclassify 460-01 (Unicom) as 460-0 (Mobile)
+        cm_re = re.compile(r"460-(00|02|04|07|08|0)([^0-9]|$)")
+        cu_re = re.compile(r"460-(01|06|09|1|6|9)([^0-9]|$)")
+        self.assertIsNone(cm_re.search("registered, 5gnr, 460-01"))
+        self.assertIsNotNone(cu_re.search("registered, 5gnr, 460-01"))
+        self.assertIsNotNone(cm_re.search("registered, 5gnr, 460-00"))
 
     def test_shell_heredocs_closed_and_inline_python_valid(self) -> None:
         for sh in list((ROOT / "scripts").glob("*.sh")) + list((ROOT / "overlay").rglob("*.sh")):
@@ -223,6 +233,27 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
         self.assertIn("TCP_CONG_BBR", ksrc)
         self.assertIn("NET_SCH_FQ", ksrc)
         self.assertIn("DYNAMIC_FTRACE", ksrc)
+        for sym in ("QCOM_WDT", "BOOTPARAM_SOFTLOCKUP_PANIC 1", "PANIC_TIMEOUT 10", "NET_SCH_CAKE", "DEBUG_INFO_NONE", "DEBUG_INFO_BTF"):
+            self.assertIn(sym, ksrc)
+        self.assertIn("stable/linux.git", ksrc)
+        self.assertIn('KERNEL_PATCH_SETS="${KERNEL_PATCH_SETS:-device cachy}"', ksrc)
+
+        # Patch sets: globally unique NNNN prefixes (apply order), git-am format, defconfig lives in device
+        names = []
+        for group in ("device", "cachy", "mglru"):
+            files = sorted((ROOT / "patches" / group).glob("*.patch"))
+            self.assertTrue(files, group)
+            for p in files:
+                self.assertRegex(p.name, r"^\d{4}-")
+                self.assertTrue(p.read_bytes().startswith(b"From "), p.name)
+                names.append(p.name[:4])
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(any("defconfig" in p.name for p in (ROOT / "patches" / "device").glob("*.patch")))
+
+        wd = (ROOT / "overlay" / "etc" / "systemd" / "system.conf.d" / "90-munch-watchdog.conf").read_text(encoding="utf-8")
+        self.assertIn("RuntimeWatchdogSec=", wd)
+        cake = (ROOT / "overlay" / "etc" / "udev" / "rules.d" / "62-munch-5g-cake.rules").read_text(encoding="utf-8")
+        self.assertIn("root cake", cake)
 
         fstab = (ROOT / "overlay" / "etc" / "fstab").read_text(encoding="utf-8")
         self.assertNotIn("discard", fstab)

@@ -28,15 +28,20 @@ on:
         required: true
         default: true
         type: boolean
-      kernel_git_url:
-        description: "主线内核仓库 (默认 olzhas0986/linux)"
+      kernel_tag:
+        description: "上游稳定版内核标签 (stable 仓库, 如 v7.4 / v7.4.1；改动时须同时改 kernel_sha)"
         required: false
-        default: "https://github.com/olzhas0986/linux.git"
+        default: "v7.4"
         type: string
-      kernel_ref:
-        description: "主线内核固定 Commit SHA (默认已锁定 40 位 SHA)"
+      kernel_sha:
+        description: "该标签对应的 40 位 Commit SHA (强制校验)"
         required: false
-        default: "34ef473d9e33f7e44e675f58544547862d279390"
+        default: "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
+        type: string
+      kernel_patch_sets:
+        description: "应用的补丁组 (patches/ 下目录名, device 必选; 可选 cachy / mglru)"
+        required: false
+        default: "device cachy"
         type: string
 
 permissions:
@@ -90,23 +95,24 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu device-tree-compiler \
             grub-common grub-efi-arm64-bin mtools dosfstools ca-certificates
 
-      - name: Configure Linux 7.4 (munch_defconfig + BORE + BBR/fq + FTRACE + OTG/UDL)
+      - name: Configure Linux 7.4 (stable tag + patches/ + watchdog/CAKE/BTF + OTG/UDL)
         id: ksha
         env:
-          KERNEL_GIT_URL: ${{ inputs.kernel_git_url || 'https://github.com/olzhas0986/linux.git' }}
-          KERNEL_REF: ${{ inputs.kernel_ref || '34ef473d9e33f7e44e675f58544547862d279390' }}
+          KERNEL_TAG: ${{ inputs.kernel_tag || 'v7.4' }}
+          KERNEL_SHA: ${{ inputs.kernel_sha || '87b69755cfd30f028f8f8822a7f1ea88036f7d88' }}
+          KERNEL_PATCH_SETS: ${{ inputs.kernel_patch_sets || 'device cachy' }}
         run: |
           chmod +x scripts/*.sh
           ./scripts/resolve_kernel_source.sh build
-          echo "sha=$(git -C build/linux rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git -C build/linux rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
       - name: Restore deterministic ccache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.ccache
-          key: munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh') }}-${{ steps.ksha.outputs.sha }}
+          key: munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh', 'patches/**') }}-${{ steps.ksha.outputs.sha }}
           restore-keys: |
-            munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh') }}-
+            munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh', 'patches/**') }}-
             munch-74-ccache-
 
       - name: Compile Kernel Image, Modules, and K40S DTB

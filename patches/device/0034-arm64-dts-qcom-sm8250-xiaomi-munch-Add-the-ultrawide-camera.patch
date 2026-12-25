@@ -1,0 +1,208 @@
+From 56d938e99aad576ef18f7b77a27f62a0b7e45246 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 15:56:26 +0500
+Subject: [PATCH] arm64: dts: qcom: sm8250-xiaomi-munch: Add the ultrawide
+ camera
+
+Add the camera PMIC and the OV8856 that sits behind the ultrawide lens.
+
+The regulators can only be set in steps of 8 mV, so some voltages are 4 mV
+above the ones of the stock firmware.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ .../boot/dts/qcom/sm8250-xiaomi-munch.dts     | 149 ++++++++++++++++++
+ 1 file changed, 149 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+index d85d4c2b1179c2..8d3468d85833ce 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+@@ -6,10 +6,12 @@
+ /dts-v1/;
+ 
+ #include <dt-bindings/arm/qcom,ids.h>
++#include <dt-bindings/clock/qcom,camcc-sm8250.h>
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/input/linux-event-codes.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
+ #include <dt-bindings/leds/common.h>
++#include <dt-bindings/media/video-interfaces.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <dt-bindings/sound/qcom,q6asm.h>
+@@ -455,6 +457,13 @@
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
++		vreg_l3c_1p2: ldo3 {
++			regulator-name = "vreg_l3c_1p2";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
+ 		vreg_l10c_3p3: ldo10 {
+ 			regulator-name = "vreg_l10c_3p3";
+ 			regulator-min-microvolt = <3000000>;
+@@ -486,6 +495,60 @@
+ };
+ 
+ /* The SM8250-AC has a faster prime core */
++&camss {
++	vdda-phy-supply = <&vreg_l5a_0p88>;
++	vdda-pll-supply = <&vreg_l9a_1p2>;
++	status = "okay";
++
++	ports {
++		/* The index is the one of the CSIPHY */
++		port@2 {
++			csiphy2_ep: endpoint {
++				clock-lanes = <7>;
++				data-lanes = <0 1 2 3>;
++				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++				remote-endpoint = <&camera_ultra_ep>;
++			};
++		};
++	};
++};
++
++&cci1 {
++	status = "okay";
++};
++
++&cci1_i2c0 {
++	camera@36 {
++		compatible = "ovti,ov8856";
++		reg = <0x36>;
++
++		avdd-supply = <&vreg_l3p_2p8>;
++		dovdd-supply = <&vreg_l6p_1p8>;
++		dvdd-supply = <&vreg_l3c_1p2>;
++
++		clocks = <&camcc CAM_CC_MCLK2_CLK>;
++		clock-names = "xvclk";
++		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		reset-gpios = <&tlmm 78 GPIO_ACTIVE_LOW>;
++
++		pinctrl-0 = <&cam2_default>;
++		pinctrl-names = "default";
++
++		orientation = <1>; /* Back facing */
++		rotation = <270>;
++
++		port {
++			camera_ultra_ep: endpoint {
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <360000000 180000000>;
++				remote-endpoint = <&csiphy2_ep>;
++			};
++		};
++	};
++};
++
+ &cpu7_opp_table {
+ 	opp-3187200000 {
+ 		opp-hz = /bits/ 64 <3187200000>;
+@@ -599,6 +662,76 @@
+ 	clock-frequency = <400000>;
+ 	status = "okay";
+ 
++	pm8008: pmic@8 {
++		compatible = "qcom,pm8008";
++		reg = <0x8>;
++
++		interrupts-extended = <&tlmm 84 IRQ_TYPE_EDGE_RISING>;
++		reset-gpios = <&tlmm 77 GPIO_ACTIVE_LOW>;
++
++		vdd-l1-l2-supply = <&vreg_s8c_1p35>;
++		vdd-l3-l4-supply = <&vreg_bob>;
++		vdd-l5-supply = <&vreg_bob>;
++		vdd-l6-supply = <&vreg_bob>;
++		vdd-l7-supply = <&vreg_bob>;
++
++		pinctrl-0 = <&pm8008_default>;
++		pinctrl-names = "default";
++
++		gpio-controller;
++		#gpio-cells = <2>;
++		gpio-ranges = <&pm8008 0 0 2>;
++
++		interrupt-controller;
++		#interrupt-cells = <2>;
++
++		#thermal-sensor-cells = <0>;
++
++		regulators {
++			vreg_l1p_1p1: ldo1 {
++				regulator-name = "vreg_l1p_1p1";
++				regulator-min-microvolt = <1104000>;
++				regulator-max-microvolt = <1104000>;
++			};
++
++			vreg_l2p_1p1: ldo2 {
++				regulator-name = "vreg_l2p_1p1";
++				regulator-min-microvolt = <1104000>;
++				regulator-max-microvolt = <1104000>;
++			};
++
++			vreg_l3p_2p8: ldo3 {
++				regulator-name = "vreg_l3p_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			vreg_l4p_2p8: ldo4 {
++				regulator-name = "vreg_l4p_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			vreg_l5p_2p9: ldo5 {
++				regulator-name = "vreg_l5p_2p9";
++				regulator-min-microvolt = <2904000>;
++				regulator-max-microvolt = <2904000>;
++			};
++
++			vreg_l6p_1p8: ldo6 {
++				regulator-name = "vreg_l6p_1p8";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++			};
++
++			vreg_l7p_2p8: ldo7 {
++				regulator-name = "vreg_l7p_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++		};
++	};
++
+ 	/* No monitored-battery, or the driver rewrites the memory of the gauge */
+ 	fuel_gauge: fuel-gauge@55 {
+ 		compatible = "ti,bq27z561";
+@@ -1006,6 +1139,22 @@
+ 		line-name = "speaker-switch";
+ 	};
+ 
++	pm8008_default: pm8008-default-state {
++		int-pins {
++			pins = "gpio84";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		reset-pins {
++			pins = "gpio77";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-up;
++		};
++	};
++
+ 	tert_mi2s_data1_active: tert-mi2s-data1-active-state {
+ 		pins = "gpio137";
+ 		function = "mi2s2_data1";

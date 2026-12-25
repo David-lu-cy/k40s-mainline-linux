@@ -1,0 +1,67 @@
+From 811a3347ecc304c881251a1bdf39170ee89e67c3 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 18:45:10 +0500
+Subject: [PATCH] arm64: dts: qcom: sm8250-xiaomi-munch: Add the fingerprint
+ reader
+
+The reader is on a bus of the secure world. Linux has its supply, its reset
+and its interrupt.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ .../boot/dts/qcom/sm8250-xiaomi-munch.dts     | 28 +++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+index a8991f9452597b..bf513ec3b74721 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+@@ -94,6 +94,20 @@
+ 		constant-charge-current-max-microamp = <3000000>;
+ 	};
+ 
++	fingerprint {
++		compatible = "goodix,gf3626";
++
++		interrupts-extended = <&tlmm 23 IRQ_TYPE_EDGE_RISING>;
++		reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
++
++		vdd-supply = <&vreg_l13a_3p0>;
++
++		pinctrl-0 = <&fp_int_default>;
++		pinctrl-names = "default";
++
++		firmware-name = "gfmun";
++	};
++
+ 	gpio-keys {
+ 		compatible = "gpio-keys";
+ 
+@@ -424,6 +438,13 @@
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
++		vreg_l13a_3p0: ldo13 {
++			regulator-name = "vreg_l13a_3p0";
++			regulator-min-microvolt = <3000000>;
++			regulator-max-microvolt = <3000000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
+ 		vreg_l14a_1p88: ldo14 {
+ 			regulator-name = "vreg_l14a_1p88";
+ 			regulator-min-microvolt = <1800000>;
+@@ -1197,6 +1218,13 @@
+ 		};
+ 	};
+ 
++	fp_int_default: fp-int-default-state {
++		pins = "gpio23";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
+ 	mdm2ap_default: mdm2ap-default-state {
+ 		pins = "gpio1", "gpio3";
+ 		function = "gpio";

@@ -1,0 +1,129 @@
+From d0d6daf1d1d4570e079a43087d7d1efbdcd914c4 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 16:39:14 +0500
+Subject: [PATCH] arm64: dts: qcom: sm8250-xiaomi-munch: Add the main camera
+
+Add the OV64B40 behind the main lens, and the motor that focuses it. The
+bus has its pull-up resistors at the I/O supply of the sensor.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ .../boot/dts/qcom/sm8250-xiaomi-munch.dts     | 84 +++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+index 8d3468d85833ce..f9df84429c74f9 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+@@ -316,6 +316,17 @@
+ 		};
+ 	};
+ 
++	vreg_cam_wide_2p9: cam-wide-2p9-regulator {
++		compatible = "regulator-fixed";
++		regulator-name = "vreg_cam_wide_2p9";
++		regulator-min-microvolt = <2900000>;
++		regulator-max-microvolt = <2900000>;
++		regulator-enable-ramp-delay = <135>;
++		gpios = <&tlmm 13 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		vin-supply = <&vreg_bob>;
++	};
++
+ 	vph_pwr: vph-pwr-regulator {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "vph_pwr";
+@@ -502,6 +513,14 @@
+ 
+ 	ports {
+ 		/* The index is the one of the CSIPHY */
++		port@1 {
++			csiphy1_ep: endpoint {
++				data-lanes = <0 1 2>;
++				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
++				remote-endpoint = <&camera_wide_ep>;
++			};
++		};
++
+ 		port@2 {
+ 			csiphy2_ep: endpoint {
+ 				clock-lanes = <7>;
+@@ -513,6 +532,55 @@
+ 	};
+ };
+ 
++&cci0 {
++	status = "okay";
++};
++
++&cci0_i2c0 {
++	vbus-supply = <&vreg_l6p_1p8>;
++
++	camera_wide_lens: camera-lens@c {
++		compatible = "dongwoon,dw9800k";
++		reg = <0x0c>;
++		vdd-supply = <&vreg_l7p_2p8>;
++
++		/* Settings of the stock firmware, the motor clicks without them */
++		dongwoon,sac-mode = <0>;
++		dongwoon,vcm-prescale = <0x73>;
++	};
++
++	camera@10 {
++		compatible = "ovti,ov64b40";
++		reg = <0x10>;
++
++		avdd-supply = <&vreg_cam_wide_2p9>;
++		dovdd-supply = <&vreg_l6p_1p8>;
++		dvdd-supply = <&vreg_l2p_1p1>;
++
++		clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
++
++		pinctrl-0 = <&camera_wide_default>;
++		pinctrl-names = "default";
++
++		lens-focus = <&camera_wide_lens>;
++		orientation = <1>; /* Back facing */
++		rotation = <270>;
++
++		port {
++			camera_wide_ep: endpoint {
++				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
++				data-lanes = <1 2 3>;
++				link-frequencies = /bits/ 64 <600000000 948000000>;
++				remote-endpoint = <&csiphy1_ep>;
++			};
++		};
++	};
++};
++
+ &cci1 {
+ 	status = "okay";
+ };
+@@ -1108,6 +1176,22 @@
+ 		bias-pull-up;
+ 	};
+ 
++	camera_wide_default: camera-wide-default-state {
++		mclk-pins {
++			pins = "gpio94";
++			function = "cam_mclk";
++			drive-strength = <4>;
++			bias-disable;
++		};
++
++		reset-pins {
++			pins = "gpio93";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
+ 	mdm2ap_default: mdm2ap-default-state {
+ 		pins = "gpio1", "gpio3";
+ 		function = "gpio";

@@ -1,0 +1,29 @@
+From 622de4940bae585869622ad2d5942682e597568e Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 16:39:13 +0500
+Subject: [PATCH] media: qcom: camss: vfe: Set the rate of the camera NoC clock
+ on SM8250
+
+The rates of the clock are listed for "camnoc_axi_src", but the driver only
+sets the rate of "camnoc_axi". The clock stays at 19.2 MHz, so the write
+engine can not empty the RDI path when a sensor sends more than about 600
+MB/s. It stops with a CCIF violation at the first line, and no buffer is
+ever completed.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/media/platform/qcom/camss/camss-vfe.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index ad09593f580280..4acc658e2db240 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -915,6 +915,7 @@ static int vfe_match_clock_names(struct vfe_device *vfe,
+ 		!strcmp(clock->name, vfe_lite_name) ||
+ 		!strcmp(clock->name, "vfe_lite") ||
+ 		!strcmp(clock->name, "camnoc_axi") ||
++		!strcmp(clock->name, "camnoc_axi_src") ||
+ 		!strcmp(clock->name, "camnoc_rt_axi"));
+ }
+ 

@@ -1,0 +1,648 @@
+From 45b639826d17dce3e374b48ad7195f2ab27784a8 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:06 +0500
+Subject: [PATCH] Input: Add driver for the FocalTech FT3658U touchscreen
+
+Add a driver for the touchscreen controller of the Xiaomi POCO F4. It
+reports up to ten contacts in units of 1/16 pixel.
+
+The time of a report is taken in the hard interrupt handler, so the speed
+of a swipe does not depend on when the thread gets to run. The controller
+sleeps while nobody has the device open and during a system suspend. It
+filters more noise while a charger is connected, which it has to be told.
+If its firmware restarts or several reads in a row fail, the controller is
+set up again.
+
+The picture can start below the first line of the panel, as described
+with touchscreen-min-y. Contacts above it are reported at its first line,
+as it is done at the other end.
+
+There is no public documentation. The framing, the registers and the report
+layout come from the driver in Xiaomi's kernel sources.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/input/touchscreen/Kconfig             |  13 +
+ drivers/input/touchscreen/Makefile            |   1 +
+ drivers/input/touchscreen/focaltech_ft3658u.c | 576 ++++++++++++++++++
+ 3 files changed, 590 insertions(+)
+ create mode 100644 drivers/input/touchscreen/focaltech_ft3658u.c
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 9b9ae8ac3f7fd3..845744fc774b9a 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -370,6 +370,19 @@ config TOUCHSCREEN_EXC3000
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called exc3000.
+ 
++config TOUCHSCREEN_FOCALTECH_FT3658U
++	tristate "FocalTech FT3658U SPI touchscreen"
++	depends on SPI && OF
++	select CRC_CCITT
++	help
++	  Say Y here to enable support for the FocalTech FT3658U touchscreen
++	  controller connected over SPI, as found in the Xiaomi POCO F4.
++
++	  If unsure, say N.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called focaltech_ft3658u.
++
+ config TOUCHSCREEN_FUJITSU
+ 	tristate "Fujitsu serial touchscreen"
+ 	select SERIO
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index bfd9de83389d88..ef254b0c446848 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -43,6 +43,7 @@ obj-$(CONFIG_TOUCHSCREEN_ELO)		+= elo.o
+ obj-$(CONFIG_TOUCHSCREEN_EGALAX)	+= egalax_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_EGALAX_SERIAL)	+= egalax_ts_serial.o
+ obj-$(CONFIG_TOUCHSCREEN_EXC3000)	+= exc3000.o
++obj-$(CONFIG_TOUCHSCREEN_FOCALTECH_FT3658U)	+= focaltech_ft3658u.o
+ obj-$(CONFIG_TOUCHSCREEN_FUJITSU)	+= fujitsu_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX)	+= goodix_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_CORE)	+= goodix_berlin_core.o
+diff --git a/drivers/input/touchscreen/focaltech_ft3658u.c b/drivers/input/touchscreen/focaltech_ft3658u.c
+new file mode 100644
+index 00000000000000..b18587ec1995a9
+--- /dev/null
++++ b/drivers/input/touchscreen/focaltech_ft3658u.c
+@@ -0,0 +1,576 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * FocalTech FT3658U touchscreen controller, SPI interface
++ *
++ * There is no public documentation. The framing, the registers and the report
++ * layout come from the driver in Xiaomi's kernel sources for the POCO F4,
++ * Copyright (c) 2012-2020 FocalTech Systems, Ltd.
++ */
++
++#include <linux/bits.h>
++#include <linux/cleanup.h>
++#include <linux/crc-ccitt.h>
++#include <linux/delay.h>
++#include <linux/devm-helpers.h>
++#include <linux/dma-mapping.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/ktime.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/power_supply.h>
++#include <linux/regulator/consumer.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#define FT3658U_REG_REPORT		0x01
++#define FT3658U_REG_CHARGER_MODE	0x8b
++#define FT3658U_REG_CHIP_ID_LO		0x9f
++#define FT3658U_REG_CHIP_ID_HI		0xa3
++#define FT3658U_REG_POWER_MODE		0xa5
++#define FT3658U_REG_FW_VERSION		0xa6
++
++#define FT3658U_CHIP_ID			0x5652
++#define FT3658U_POWER_MODE_SLEEP	0x03
++
++/* Frame: register, control, length (BE16), 3 dummy, data, CRC (LE16, reads only) */
++#define FT3658U_HDR_LEN			7
++#define FT3658U_CRC_LEN			2
++#define FT3658U_CTRL_WRITE		0x00
++#define FT3658U_CTRL_READ_CRC		0xa0
++/* The controller answers with its status while it receives the length */
++#define FT3658U_STATUS_POS		3
++#define FT3658U_STATUS_ERR		0xa0
++#define FT3658U_TRIES			3
++/* Chip select has to stay high for this long between two frames */
++#define FT3658U_FRAME_GAP_US		150
++
++/*
++ * Report: a byte for the palm detection, the number of contacts, then one entry
++ * for each contact, in no particular order. Unused entries are filled with 0xff.
++ *
++ *	0	event (2 bits), reserved (2), X[15:12]
++ *	1	X[11:4]
++ *	2	contact id (4 bits), Y[15:12]
++ *	3	Y[11:4]
++ *	4	X[3:0], Y[3:0]
++ *	5	size of the contact (4 bits), reserved (4)
++ *
++ * A position unit is 1/16 of a pixel.
++ */
++#define FT3658U_MAX_CONTACTS		10
++#define FT3658U_CONTACT_LEN		6
++#define FT3658U_CONTACTS_POS		2
++#define FT3658U_REPORT_LEN		(FT3658U_CONTACTS_POS + \
++					 FT3658U_MAX_CONTACTS * FT3658U_CONTACT_LEN)
++#define FT3658U_EVENT_DOWN		0
++#define FT3658U_EVENT_CONTACT		2
++
++#define FT3658U_RESET_MS		200
++#define FT3658U_READY_TRIES		20
++#define FT3658U_READY_INTERVAL_MS	20
++#define FT3658U_MAX_ERRORS		5
++
++#define FT3658U_VDD_UV			3200000
++
++struct ft3658u {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct touchscreen_properties prop;
++	struct gpio_desc *reset;
++	struct regulator *vio;
++	struct regulator *vdd;
++
++	struct notifier_block psy_nb;
++	struct work_struct charger_work;
++
++	ktime_t irq_time;
++	unsigned int errors;
++
++	/* Protects the members below and the registers of the controller */
++	struct mutex lock;
++	ktime_t frame_end;
++	bool running;
++	bool charger;
++
++	u8 tx[FT3658U_HDR_LEN + FT3658U_REPORT_LEN + FT3658U_CRC_LEN];
++	__dma_from_device_group_begin();
++	u8 rx[FT3658U_HDR_LEN + FT3658U_REPORT_LEN + FT3658U_CRC_LEN];
++};
++
++static int ft3658u_transfer(struct ft3658u *ts, size_t len)
++{
++	struct spi_transfer xfer = {
++		.tx_buf = ts->tx,
++		.rx_buf = ts->rx,
++		.len = len,
++	};
++	s64 since = ktime_us_delta(ktime_get(), ts->frame_end);
++	int error;
++
++	if (since < FT3658U_FRAME_GAP_US)
++		fsleep(FT3658U_FRAME_GAP_US - since);
++
++	error = spi_sync_transfer(ts->spi, &xfer, 1);
++	ts->frame_end = ktime_get();
++	if (error)
++		return error;
++
++	return ts->rx[FT3658U_STATUS_POS] & FT3658U_STATUS_ERR ? -EIO : 0;
++}
++
++static void ft3658u_prepare(struct ft3658u *ts, u8 reg, u8 ctrl, size_t len)
++{
++	memset(ts->tx, 0, sizeof(ts->tx));
++	ts->tx[0] = reg;
++	ts->tx[1] = ctrl;
++	put_unaligned_be16(len, &ts->tx[2]);
++}
++
++/* Returns the data in the receive buffer, valid until the next frame */
++static const u8 *ft3658u_read(struct ft3658u *ts, u8 reg, size_t len)
++{
++	const u8 *data = &ts->rx[FT3658U_HDR_LEN];
++	int error, tries = FT3658U_TRIES;
++
++	lockdep_assert_held(&ts->lock);
++
++	do {
++		ft3658u_prepare(ts, reg, FT3658U_CTRL_READ_CRC, len);
++		error = ft3658u_transfer(ts, FT3658U_HDR_LEN + len + FT3658U_CRC_LEN);
++		if (!error && crc_ccitt(0xffff, data, len) != get_unaligned_le16(data + len))
++			error = -EBADMSG;
++	} while (error && --tries);
++
++	return error ? ERR_PTR(error) : data;
++}
++
++static int ft3658u_write(struct ft3658u *ts, u8 reg, u8 value)
++{
++	int error, tries = FT3658U_TRIES;
++
++	lockdep_assert_held(&ts->lock);
++
++	do {
++		ft3658u_prepare(ts, reg, FT3658U_CTRL_WRITE, 1);
++		ts->tx[FT3658U_HDR_LEN] = value;
++		error = ft3658u_transfer(ts, FT3658U_HDR_LEN + 1);
++	} while (error && --tries);
++
++	return error;
++}
++
++static int ft3658u_read_id(struct ft3658u *ts)
++{
++	const u8 *data;
++	u16 id;
++
++	data = ft3658u_read(ts, FT3658U_REG_CHIP_ID_HI, 1);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++	id = *data << 8;
++
++	data = ft3658u_read(ts, FT3658U_REG_CHIP_ID_LO, 1);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++
++	return id | *data;
++}
++
++static int ft3658u_wait_ready(struct ft3658u *ts)
++{
++	int id, tries = FT3658U_READY_TRIES;
++
++	for (;;) {
++		id = ft3658u_read_id(ts);
++		if (id == FT3658U_CHIP_ID)
++			return 0;
++		if (!--tries)
++			break;
++		msleep(FT3658U_READY_INTERVAL_MS);
++	}
++
++	dev_err(&ts->spi->dev, "controller not ready: %d\n", id);
++
++	return id < 0 ? id : -ENODEV;
++}
++
++/* Leaves the controller with the default settings of its firmware */
++static int ft3658u_reset(struct ft3658u *ts)
++{
++	gpiod_set_value_cansleep(ts->reset, 1);
++	fsleep(1000);
++	gpiod_set_value_cansleep(ts->reset, 0);
++	msleep(FT3658U_RESET_MS);
++
++	return ft3658u_wait_ready(ts);
++}
++
++/* A charger couples noise into the panel, the firmware filters more if told so */
++static void ft3658u_set_charger_mode(struct ft3658u *ts, bool charger)
++{
++	int error;
++
++	error = ft3658u_write(ts, FT3658U_REG_CHARGER_MODE, charger);
++	if (error)
++		dev_warn(&ts->spi->dev, "failed to set the charger mode: %d\n", error);
++	else
++		ts->charger = charger;
++}
++
++static void ft3658u_charger_work(struct work_struct *work)
++{
++	struct ft3658u *ts = container_of(work, struct ft3658u, charger_work);
++	bool charger = power_supply_is_system_supplied() > 0;
++
++	guard(mutex)(&ts->lock);
++
++	if (ts->running && charger != ts->charger)
++		ft3658u_set_charger_mode(ts, charger);
++}
++
++static int ft3658u_psy_notify(struct notifier_block *nb, unsigned long event, void *psy)
++{
++	struct ft3658u *ts = container_of(nb, struct ft3658u, psy_nb);
++
++	schedule_work(&ts->charger_work);
++
++	return NOTIFY_OK;
++}
++
++static int ft3658u_start(struct ft3658u *ts)
++{
++	int error;
++
++	scoped_guard(mutex, &ts->lock) {
++		error = ft3658u_reset(ts);
++		if (error)
++			return error;
++
++		ts->charger = false;
++		ts->running = true;
++	}
++
++	schedule_work(&ts->charger_work);
++
++	return 0;
++}
++
++static void ft3658u_stop(struct ft3658u *ts)
++{
++	guard(mutex)(&ts->lock);
++
++	ts->running = false;
++	/* Only a reset ends the sleep */
++	if (ft3658u_write(ts, FT3658U_REG_POWER_MODE, FT3658U_POWER_MODE_SLEEP))
++		dev_warn(&ts->spi->dev, "failed to put the controller to sleep\n");
++}
++
++static void ft3658u_finish_frame(struct ft3658u *ts)
++{
++	input_set_timestamp(ts->input, ts->irq_time);
++	/* Lifts all contacts that were not reported */
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++}
++
++static void ft3658u_report(struct ft3658u *ts, const u8 *report)
++{
++	const u8 *p = report + FT3658U_CONTACTS_POS;
++	const u8 *end = report + FT3658U_REPORT_LEN;
++	unsigned int min_y = input_abs_get_min(ts->input, ABS_MT_POSITION_Y);
++
++	for (; p < end; p += FT3658U_CONTACT_LEN) {
++		unsigned int event = p[0] >> 6, id = p[2] >> 4, x, y;
++
++		if (id >= FT3658U_MAX_CONTACTS)
++			break;
++		if (event != FT3658U_EVENT_DOWN && event != FT3658U_EVENT_CONTACT)
++			continue;
++
++		x = (p[0] & 0x0f) << 12 | p[1] << 4 | p[4] >> 4;
++		y = (p[2] & 0x0f) << 12 | p[3] << 4 | (p[4] & 0x0f);
++
++		input_mt_slot(ts->input, id);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
++		touchscreen_report_pos(ts->input, &ts->prop,
++				       min(x, ts->prop.max_x),
++				       clamp(y, min_y, ts->prop.max_y),
++				       true);
++	}
++
++	ft3658u_finish_frame(ts);
++}
++
++static irqreturn_t ft3658u_irq(int irq, void *data)
++{
++	struct ft3658u *ts = data;
++
++	ts->irq_time = ktime_get();
++
++	return IRQ_WAKE_THREAD;
++}
++
++static irqreturn_t ft3658u_irq_thread(int irq, void *data)
++{
++	struct ft3658u *ts = data;
++	const u8 *report;
++	int error = 0;
++
++	scoped_guard(mutex, &ts->lock) {
++		report = ft3658u_read(ts, FT3658U_REG_REPORT, FT3658U_REPORT_LEN);
++		if (!IS_ERR(report) && memchr_inv(report, 0xff, FT3658U_REPORT_LEN)) {
++			ts->errors = 0;
++			ft3658u_report(ts, report);
++			return IRQ_HANDLED;
++		}
++
++		/* This may have been the report that lifts the last contact */
++		ft3658u_finish_frame(ts);
++
++		if (IS_ERR(report)) {
++			dev_warn_ratelimited(&ts->spi->dev, "failed to read a report: %pe\n",
++					     report);
++			if (++ts->errors < FT3658U_MAX_ERRORS)
++				return IRQ_HANDLED;
++			error = PTR_ERR(report);
++		} else {
++			/* The firmware has just started, and with it the defaults are back */
++			error = ft3658u_wait_ready(ts);
++			ts->charger = false;
++		}
++	}
++
++	if (error) {
++		dev_warn(&ts->spi->dev, "resetting the controller\n");
++		ts->errors = 0;
++		ft3658u_start(ts);
++	} else {
++		schedule_work(&ts->charger_work);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static int ft3658u_open(struct input_dev *input)
++{
++	struct ft3658u *ts = input_get_drvdata(input);
++	int error;
++
++	error = ft3658u_start(ts);
++	if (error)
++		return error;
++
++	enable_irq(ts->spi->irq);
++
++	return 0;
++}
++
++static void ft3658u_close(struct input_dev *input)
++{
++	struct ft3658u *ts = input_get_drvdata(input);
++
++	disable_irq(ts->spi->irq);
++	ft3658u_stop(ts);
++	ts->irq_time = ktime_get();
++	ft3658u_finish_frame(ts);
++}
++
++static void ft3658u_power_off(void *data)
++{
++	struct ft3658u *ts = data;
++
++	gpiod_set_value_cansleep(ts->reset, 1);
++	regulator_disable(ts->vdd);
++	regulator_disable(ts->vio);
++}
++
++static int ft3658u_power_on(struct ft3658u *ts)
++{
++	struct device *dev = &ts->spi->dev;
++	int error;
++
++	error = regulator_set_voltage(ts->vdd, FT3658U_VDD_UV, FT3658U_VDD_UV);
++	if (error)
++		dev_warn(dev, "failed to set VDD to 3.2 V: %d\n", error);
++
++	error = regulator_enable(ts->vio);
++	if (error)
++		return error;
++	fsleep(1000);
++
++	error = regulator_enable(ts->vdd);
++	if (error) {
++		regulator_disable(ts->vio);
++		return error;
++	}
++	fsleep(10000);
++
++	return devm_add_action_or_reset(dev, ft3658u_power_off, ts);
++}
++
++static void ft3658u_remove_notifier(void *data)
++{
++	struct ft3658u *ts = data;
++
++	power_supply_unreg_notifier(&ts->psy_nb);
++}
++
++static int ft3658u_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct ft3658u *ts;
++	const u8 *version;
++	int error;
++
++	if (spi->irq <= 0)
++		return dev_err_probe(dev, -EINVAL, "no interrupt\n");
++
++	ts = devm_kzalloc_obj(dev, *ts);
++	if (!ts)
++		return -ENOMEM;
++	ts->spi = spi;
++	spi_set_drvdata(spi, ts);
++
++	error = devm_mutex_init(dev, &ts->lock);
++	if (error)
++		return error;
++
++	error = devm_work_autocancel(dev, &ts->charger_work, ft3658u_charger_work);
++	if (error)
++		return error;
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	error = spi_setup(spi);
++	if (error)
++		return error;
++
++	ts->vio = devm_regulator_get(dev, "vio");
++	if (IS_ERR(ts->vio))
++		return dev_err_probe(dev, PTR_ERR(ts->vio), "failed to get vio\n");
++
++	ts->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(ts->vdd))
++		return dev_err_probe(dev, PTR_ERR(ts->vdd), "failed to get vdd\n");
++
++	/* Keep the controller in reset until the supplies are up */
++	ts->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ts->reset))
++		return dev_err_probe(dev, PTR_ERR(ts->reset), "failed to get reset\n");
++
++	error = ft3658u_power_on(ts);
++	if (error)
++		return dev_err_probe(dev, error, "failed to power on\n");
++
++	scoped_guard(mutex, &ts->lock) {
++		error = ft3658u_reset(ts);
++		if (error)
++			return error;
++
++		version = ft3658u_read(ts, FT3658U_REG_FW_VERSION, 1);
++		if (!IS_ERR(version))
++			dev_dbg(dev, "firmware version %#04x\n", *version);
++	}
++	/* Nobody listens yet */
++	ft3658u_stop(ts);
++
++	ts->input = devm_input_allocate_device(dev);
++	if (!ts->input)
++		return -ENOMEM;
++
++	ts->input->name = "FocalTech FT3658U Touchscreen";
++	ts->input->id.bustype = BUS_SPI;
++	ts->input->open = ft3658u_open;
++	ts->input->close = ft3658u_close;
++	input_set_drvdata(ts->input, ts);
++
++	/* The limits come from touchscreen-size-x/y */
++	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, U16_MAX, 0, 0);
++	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, U16_MAX, 0, 0);
++	touchscreen_parse_properties(ts->input, true, &ts->prop);
++
++	error = input_mt_init_slots(ts->input, FT3658U_MAX_CONTACTS,
++				    INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (error)
++		return error;
++
++	error = devm_request_threaded_irq(dev, spi->irq, ft3658u_irq, ft3658u_irq_thread,
++					  IRQF_ONESHOT | IRQF_NO_AUTOEN, dev_name(dev), ts);
++	if (error)
++		return dev_err_probe(dev, error, "failed to request the interrupt\n");
++
++	error = input_register_device(ts->input);
++	if (error)
++		return error;
++
++	ts->psy_nb.notifier_call = ft3658u_psy_notify;
++	error = power_supply_reg_notifier(&ts->psy_nb);
++	if (error)
++		return error;
++
++	return devm_add_action_or_reset(dev, ft3658u_remove_notifier, ts);
++}
++
++static int ft3658u_suspend(struct device *dev)
++{
++	struct ft3658u *ts = dev_get_drvdata(dev);
++
++	guard(mutex)(&ts->input->mutex);
++
++	if (input_device_enabled(ts->input))
++		ft3658u_close(ts->input);
++
++	return 0;
++}
++
++static int ft3658u_resume(struct device *dev)
++{
++	struct ft3658u *ts = dev_get_drvdata(dev);
++	int error;
++
++	guard(mutex)(&ts->input->mutex);
++
++	if (!input_device_enabled(ts->input))
++		return 0;
++
++	error = ft3658u_start(ts);
++	/* Even after an error, as ft3658u_close() is going to disable it again */
++	enable_irq(ts->spi->irq);
++
++	return error;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ft3658u_pm_ops, ft3658u_suspend, ft3658u_resume);
++
++static const struct of_device_id ft3658u_of_match[] = {
++	{ .compatible = "focaltech,ft3658u" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ft3658u_of_match);
++
++static const struct spi_device_id ft3658u_spi_ids[] = {
++	{ "ft3658u" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, ft3658u_spi_ids);
++
++static struct spi_driver ft3658u_driver = {
++	.driver = {
++		.name = "focaltech-ft3658u",
++		.of_match_table = ft3658u_of_match,
++		.pm = pm_sleep_ptr(&ft3658u_pm_ops),
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++	.probe = ft3658u_probe,
++	.id_table = ft3658u_spi_ids,
++};
++module_spi_driver(ft3658u_driver);
++
++MODULE_DESCRIPTION("FocalTech FT3658U SPI touchscreen driver");
++MODULE_LICENSE("GPL");

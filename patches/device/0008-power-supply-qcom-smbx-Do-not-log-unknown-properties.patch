@@ -1,0 +1,26 @@
+From a94729b61ff5206ecbc97839d60dc4fc98d5a9df Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:07 +0500
+Subject: [PATCH] power: supply: qcom_smbx: Do not log unknown properties
+
+power_supply_is_system_supplied() asks every supply for its scope, and each
+call put an error into the log. It is not an error if a supply does not
+have a property.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/power/supply/qcom_smbx.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index 0047d3c1ffe45c..e3cf20718d0617 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -863,7 +863,6 @@ static int smb_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_USB_TYPE:
+ 		return smb_apsd_get_charger_type(chip, &val->intval);
+ 	default:
+-		dev_err(chip->dev, "invalid property: %d\n", psp);
+ 		return -EINVAL;
+ 	}
+ }

@@ -1,0 +1,36 @@
+From 4bb72a4535ddc66bf4167fd8a8d4928b6a75d3a1 Mon Sep 17 00:00:00 2001
+From: Anusha Arun Nandi <anusha.nandi@oss.qualcomm.com>
+Date: Fri, 17 Jul 2026 16:13:29 -0700
+Subject: [PATCH] media: qcom: camss: Add sa8300 C-PHY 3ph lane config
+
+Share the C-PHY/D-PHY lane_regs selection for CAMSS_8300 so
+the sa8300 platform uses the same 3ph handling as CAMSS_8775P. Also drop
+CAMSS_8300 from the missing-C-PHY-table guard now that a C-PHY table is
+provided.
+
+Co-developed-by: Jigarkumar Zala <jigarkumar.zala@oss.qualcomm.com>
+Signed-off-by: Jigarkumar Zala <jigarkumar.zala@oss.qualcomm.com>
+Signed-off-by: Anusha Arun Nandi <anusha.nandi@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c | 8 --------
+ 1 file changed, 8 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index 3520b8ff5846ba..1876b8035477e7 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -1416,14 +1416,6 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 		}
+ 		break;
+ 	case CAMSS_8300:
+-		if (c->phy_cfg == V4L2_MBUS_CSI2_DPHY) {
+-			regs->lane_regs = &lane_regs_sa8775p[0];
+-			regs->lane_array_size = ARRAY_SIZE(lane_regs_sa8775p);
+-		} else if (c->phy_cfg == V4L2_MBUS_CSI2_CPHY) {
+-			regs->lane_regs = NULL;
+-			regs->lane_array_size = 0;
+-		}
+-		break;
+ 	case CAMSS_8775P:
+ 		if (c->phy_cfg == V4L2_MBUS_CSI2_CPHY) {
+ 			regs->lane_regs = &lane_regs_sa8775p_3ph[0];
