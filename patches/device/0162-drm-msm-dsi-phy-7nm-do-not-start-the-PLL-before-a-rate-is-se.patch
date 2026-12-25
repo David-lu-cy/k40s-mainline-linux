@@ -1,0 +1,92 @@
+From 05ecc8e298065de0962df5e0e0c51b5bb9433c11 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Sat, 5 Dec 2026 13:23:09 +0500
+Subject: [PATCH] drm/msm/dsi/phy: 7nm: do not start the PLL before a rate is
+ set
+
+When the DSI PHY registers its clock provider, the clock core reparents
+the orphaned disp_cc_mdss_pclk0_clk_src to dsi0_phy_pll_out_dsiclk.
+That RCG has CLK_OPS_PARENT_ENABLE, so the core prepares and enables
+the PLL around the reparent. At that point no rate has been programmed
+and the PLL cannot lock:
+
+  DSI PLL(0) lock failed, status=0x00000000
+  PLL(0) lock failed
+  dsi0_phy_pll_out_dsiclk already disabled
+  WARNING: drivers/clk/clk.c:1259 at clk_core_disable+0x100/0x110
+
+Remember whether the PLL has been programmed (by set_rate, or by the
+bootloader if the rate can be read back) and leave it off in prepare
+until then. Unprepare then has nothing to undo; skipping it avoids
+"imbalance in disabling PLL bias".
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c | 26 +++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+index ce86dbf6188930..14cb6e3b07de0d 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+@@ -84,6 +84,11 @@ struct dsi_pll_7nm {
+ 
+ 	u64 vco_current_rate;
+ 
++	/* the PLL registers have been programmed for vco_current_rate */
++	bool vco_programmed;
++	/* prepare left the PLL off, so unprepare has nothing to undo */
++	bool prepare_skipped;
++
+ 	/* protects REG_DSI_7nm_PHY_CMN_CLK_CFG0 register */
+ 	spinlock_t postdiv_lock;
+ 
+@@ -355,6 +360,7 @@ static int dsi_pll_7nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	    parent_rate);
+ 
+ 	pll_7nm->vco_current_rate = rate;
++	pll_7nm->vco_programmed = true;
+ 
+ 	dsi_pll_setup_config(&config);
+ 
+@@ -496,6 +502,19 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
+ 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+ 	int rc;
+ 
++	/*
++	 * The clock core prepares the PLL as a parent while it reparents the
++	 * orphaned pixel clock source of the display clock controller
++	 * (CLK_OPS_PARENT_ENABLE) during dsi_phy_driver_probe(). No rate has
++	 * been programmed then and the PLL cannot lock; the failed prepare is
++	 * followed by an unbalanced disable. Leave the PLL off until a rate
++	 * has been set.
++	 */
++	if (!pll_7nm->vco_programmed) {
++		pll_7nm->prepare_skipped = true;
++		return 0;
++	}
++
+ 	dsi_pll_enable_pll_bias(pll_7nm);
+ 	if (pll_7nm->slave)
+ 		dsi_pll_enable_pll_bias(pll_7nm->slave);
+@@ -549,6 +568,11 @@ static void dsi_pll_7nm_vco_unprepare(struct clk_hw *hw)
+ {
+ 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+ 
++	if (pll_7nm->prepare_skipped) {
++		pll_7nm->prepare_skipped = false;
++		return;
++	}
++
+ 	/*
+ 	 * To avoid any stray glitches while abruptly powering down the PLL
+ 	 * make sure to gate the clock using the clock enable bit before
+@@ -894,6 +918,8 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
+ 	 */
+ 	if (!dsi_pll_7nm_vco_recalc_rate(&pll_7nm->clk_hw, VCO_REF_CLK_RATE))
+ 		pll_7nm->vco_current_rate = pll_7nm->phy->cfg->min_pll_rate;
++	else
++		pll_7nm->vco_programmed = true;	/* left running by the bootloader */
+ 
+ 	return 0;
+ }

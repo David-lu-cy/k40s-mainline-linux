@@ -1,0 +1,37 @@
+From b8e155cad5c7087bc076e37bf80e38ca86bcf2d6 Mon Sep 17 00:00:00 2001
+From: Eric Naim <dnaim@cachyos.org>
+Date: Mon, 9 Nov 2026 11:11:09 +0800
+Subject: [PATCH] CACHY: Disable DELAY_DEQUEUE
+
+DELAY_DEQUEUE keeps a task that is being dequeued in a delayed state
+rather than immediately removing it. This is good for fairness, but
+wakeup response is impaired.
+
+Cachymod[1] disables this and the community has noticed great results
+from having it disabled. Let's disable it here too as well.
+
+[1] https://github.com/marioroy/cachymod
+
+Signed-off-by: Eric Naim <dnaim@cachyos.org>
+---
+ kernel/sched/features.h | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 8f0dee8fc47557..8c669457726164 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -55,8 +55,13 @@ SCHED_FEAT(CACHE_HOT_BUDDY, true)
+  *
+  * DELAY_ZERO clips the lag on dequeue (or wakeup) to 0.
+  */
++#ifdef CONFIG_CACHY
++SCHED_FEAT(DELAY_DEQUEUE, false)
++SCHED_FEAT(DELAY_ZERO, false)
++#else
+ SCHED_FEAT(DELAY_DEQUEUE, true)
+ SCHED_FEAT(DELAY_ZERO, true)
++#endif
+ 
+ SCHED_FEAT(PARANOID_AVG, false)
+ 

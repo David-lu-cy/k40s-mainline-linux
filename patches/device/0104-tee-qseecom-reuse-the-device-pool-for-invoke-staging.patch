@@ -1,0 +1,82 @@
+From a8e79ce683d724c54ba9c77b4f1fd09e11c01c30 Mon Sep 17 00:00:00 2001
+From: Sam Day <me@samcday.com>
+Date: Sun, 13 Sep 2026 14:13:03 +1000
+Subject: [PATCH] tee: qseecom: reuse the device pool for invoke staging
+
+Sargo fingerprint initialization can complete successfully but be followed
+by a stalled firmware-loader shutdown and watchdog reset. A disposable
+comparison reproduces this with per-invoke coherent pools and completes
+with the existing device-owned TZ pool.
+
+Allocate invoke staging from that pool so its coherent backing mappings
+remain available between commands. Preserve the allocation size, copies,
+address validation, secure calls and complete buffer clearing. Each
+command still releases its own chunk; user-mapped memory remains separate.
+
+The comparison narrows the failure to this allocation/lifetime change;
+it does not establish the precise underlying platform fault.
+
+Signed-off-by: Sam Day <me@samcday.com>
+---
+ drivers/tee/qseecom/core.c | 30 ++++++++++++------------------
+ 1 file changed, 12 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/tee/qseecom/core.c b/drivers/tee/qseecom/core.c
+index 00ab4eb406e9f9..de2f8e05fe0718 100644
+--- a/drivers/tee/qseecom/core.c
++++ b/drivers/tee/qseecom/core.c
+@@ -863,11 +863,7 @@ static int qseecom_tee_invoke_func(struct tee_context *ctx,
+ 	}
+ 
+ 	{
+-		struct qcom_tzmem_pool_config bc = {
+-			.policy = QCOM_TZMEM_POLICY_STATIC,
+-		};
+-		struct qcom_tzmem_pool *bp;
+-		size_t need, off;
++		size_t need, off, staging_size;
+ 		void *b;
+ 		unsigned int k;
+ 
+@@ -895,20 +891,19 @@ static int qseecom_tee_invoke_func(struct tee_context *ctx,
+ 		if (need < req_size || need > QSEECOM_TEE_MAX_XFER)
+ 			return -EINVAL;
+ 
+-		bc.initial_size = PAGE_ALIGN(need) + PAGE_SIZE;
+-		bc.max_size = bc.initial_size;
++		staging_size = PAGE_ALIGN(need) + PAGE_SIZE;
+ 
+-		bp = qcom_tzmem_pool_new(&bc);
+-		if (IS_ERR(bp))
+-			return PTR_ERR(bp);
+-
+-		b = qcom_tzmem_alloc(bp, bc.initial_size, GFP_KERNEL);
+-		if (!b) {
+-			qcom_tzmem_pool_free(bp);
++		/*
++		 * Keep coherent backing mappings alive between invocations.
++		 * The device-owned TZ pool is kernel-only; individual staging
++		 * chunks are still cleared and released after each command.
++		 */
++		b = qcom_tzmem_alloc(ctxdata->qtee->mempool, staging_size,
++				     GFP_KERNEL);
++		if (!b)
+ 			return -ENOMEM;
+-		}
+ 
+-		memset(b, 0, bc.initial_size);
++		memset(b, 0, staging_size);
+ 		memcpy(b, req, req_size);
+ 
+ 		/* Copy each patched buffer in and repoint the request at it. */
+@@ -983,9 +978,8 @@ static int qseecom_tee_invoke_func(struct tee_context *ctx,
+ 
+ out_free:
+ 		/* Clear credentials and other sensitive application data. */
+-		memzero_explicit(b, bc.initial_size);
++		memzero_explicit(b, staging_size);
+ 		qcom_tzmem_free(b);
+-		qcom_tzmem_pool_free(bp);
+ 
+ 		if (ret)
+ 			return ret;

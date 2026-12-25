@@ -1,0 +1,39 @@
+From cddf597e896eb34a5246b9a95554421d653e0f6b Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:11 +0500
+Subject: [PATCH] arm64: dts: qcom: sm8250: Drop the DMA pool of the ADSP
+ remote heap
+
+fastrpc assigns the whole adsp-rpc-remote-heap region to the ADSP when it
+probes, and the kernel loses access to it. The region is still described as
+a shared-dma-pool, so devm_of_reserved_mem_device_init() attaches it to the
+fastrpc device, and fastrpc_remote_heap_alloc() later takes buffers from it
+with dma_alloc_coherent() and clears them: the kernel writes to memory that
+is no longer its own.
+
+Drop the compatible, so that the region is only reserved and the buffers of
+the remote heap come from ordinary DMA memory.
+
+Fixes: 531ce288b6dd ("arm64: dts: qcom: sm8250: Add memory-region for audio PD")
+Assisted-by: Claude:claude-opus-5-5
+---
+ arch/arm64/boot/dts/qcom/sm8250.dtsi | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250.dtsi b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+index f415da478c998a..be8aa3574ca3e7 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -865,11 +865,10 @@
+ 		};
+ 
+ 		adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
+-			compatible = "shared-dma-pool";
+ 			alloc-ranges = <0x0 0x80000000 0x0 0x80000000>;
+-			no-map;
+ 			alignment = <0x0 0x400000>;
+ 			size = <0x0 0x800000>;
++			no-map;
+ 		};
+ 	};
+ 

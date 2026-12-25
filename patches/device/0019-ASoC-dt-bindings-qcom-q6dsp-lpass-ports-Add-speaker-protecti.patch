@@ -1,0 +1,59 @@
+From 4007461be8ab5560a61c010dffd886fcf91f8e2f Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:09 +0500
+Subject: [PATCH] ASoC: dt-bindings: qcom,q6dsp-lpass-ports: Add speaker
+ protection
+
+Smart amplifiers measure the current of the speaker. The DSP uses it to
+keep the speaker within its limits for temperature and excursion. Describe
+the capture dai with the measurements, the file with the parameters and
+where the resistance of each speaker is stored.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ .../sound/qcom,q6dsp-lpass-ports.yaml         | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,q6dsp-lpass-ports.yaml b/Documentation/devicetree/bindings/sound/qcom,q6dsp-lpass-ports.yaml
+index 63f53837bd9fb2..119b018c11d511 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,q6dsp-lpass-ports.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,q6dsp-lpass-ports.yaml
+@@ -49,6 +49,28 @@ patternProperties:
+           minimum: 0
+           maximum: 3
+ 
++      firmware-name:
++        maxItems: 1
++        description:
++          Topologies and parameters of the speaker protection in the DSP, for
++          an MI2S playback dai with smart amplifiers
++
++      qcom,feedback-dai:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        description:
++          ID of the MI2S capture dai that carries the speaker currents measured
++          by the amplifiers
++
++      nvmem-cells:
++        items:
++          - description: Resistance of the left speaker at 25 degrees C in milliohm
++          - description: Resistance of the right speaker
++
++      nvmem-cell-names:
++        items:
++          - const: left
++          - const: right
++
+       qcom,tdm-sync-mode:
+         $ref: /schemas/types.yaml#/definitions/uint32
+         enum: [0, 1, 2]
+@@ -103,6 +125,9 @@ patternProperties:
+     required:
+       - reg
+ 
++    dependencies:
++      firmware-name: ['qcom,feedback-dai']
++
+     allOf:
+       - if:
+           properties:

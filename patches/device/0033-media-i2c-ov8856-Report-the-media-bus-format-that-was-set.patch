@@ -1,0 +1,95 @@
+From de5172d0e4d283731b29515b23d0414756692b5f Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 15:56:25 +0500
+Subject: [PATCH] media: i2c: ov8856: Report the media bus format that was set
+
+Reading the active format always returned the default code of the mode, and
+changed the one that the sensor uses, too. If another code was set before,
+the format does not match the one of the receiver, and the stream does not
+start:
+
+  qcom-camss ac6a000.camss: Failed to start media pipeline: -32
+
+A try format changed the active code as well. Only set it together with the
+active format, and return it.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/media/i2c/ov8856.c | 22 +++++++++++++---------
+ 1 file changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/media/i2c/ov8856.c b/drivers/media/i2c/ov8856.c
+index 1c879e461fa5d4..0d7235548a1218 100644
+--- a/drivers/media/i2c/ov8856.c
++++ b/drivers/media/i2c/ov8856.c
+@@ -1976,9 +1976,8 @@ static int ov8856_init_controls(struct ov8856 *ov8856)
+ 	return ret;
+ }
+ 
+-static void ov8856_update_pad_format(struct ov8856 *ov8856,
+-				     const struct ov8856_mode *mode,
+-				     struct v4l2_mbus_framefmt *fmt)
++static int ov8856_update_pad_format(const struct ov8856_mode *mode,
++				    struct v4l2_mbus_framefmt *fmt)
+ {
+ 	int index;
+ 
+@@ -1990,8 +1989,9 @@ static void ov8856_update_pad_format(struct ov8856 *ov8856,
+ 	if (index == ARRAY_SIZE(ov8856_mbus_codes))
+ 		index = mode->default_mbus_index;
+ 	fmt->code = ov8856_mbus_codes[index];
+-	ov8856->cur_mbus_index = index;
+ 	fmt->field = V4L2_FIELD_NONE;
++
++	return index;
+ }
+ 
+ static int ov8856_start_streaming(struct ov8856 *ov8856)
+@@ -2133,6 +2133,7 @@ static int ov8856_set_format(struct v4l2_subdev *sd,
+ 	struct ov8856 *ov8856 = to_ov8856(sd);
+ 	const struct ov8856_mode *mode;
+ 	s32 vblank_def, h_blank;
++	int index;
+ 
+ 	mode = v4l2_find_nearest_size(ov8856->priv_lane->supported_modes,
+ 				      ov8856->modes_size,
+@@ -2140,11 +2141,12 @@ static int ov8856_set_format(struct v4l2_subdev *sd,
+ 				      fmt->format.height);
+ 
+ 	mutex_lock(&ov8856->mutex);
+-	ov8856_update_pad_format(ov8856, mode, &fmt->format);
++	index = ov8856_update_pad_format(mode, &fmt->format);
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+ 		*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
+ 	} else {
+ 		ov8856->cur_mode = mode;
++		ov8856->cur_mbus_index = index;
+ 		__v4l2_ctrl_s_ctrl(ov8856->link_freq, mode->link_freq_index);
+ 		__v4l2_ctrl_s_ctrl_int64(ov8856->pixel_rate,
+ 					 to_rate(ov8856->priv_lane->link_freq_menu_items,
+@@ -2179,11 +2181,13 @@ static int ov8856_get_format(struct v4l2_subdev *sd,
+ 	struct ov8856 *ov8856 = to_ov8856(sd);
+ 
+ 	mutex_lock(&ov8856->mutex);
+-	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
++	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+ 		fmt->format = *v4l2_subdev_state_get_format(sd_state,
+ 							    fmt->pad);
+-	else
+-		ov8856_update_pad_format(ov8856, ov8856->cur_mode, &fmt->format);
++	} else {
++		fmt->format.code = ov8856_mbus_codes[ov8856->cur_mbus_index];
++		ov8856_update_pad_format(ov8856->cur_mode, &fmt->format);
++	}
+ 
+ 	mutex_unlock(&ov8856->mutex);
+ 
+@@ -2231,7 +2235,7 @@ static int ov8856_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ 	struct ov8856 *ov8856 = to_ov8856(sd);
+ 
+ 	mutex_lock(&ov8856->mutex);
+-	ov8856_update_pad_format(ov8856, &ov8856->priv_lane->supported_modes[0],
++	ov8856_update_pad_format(&ov8856->priv_lane->supported_modes[0],
+ 				 v4l2_subdev_state_get_format(fh->state, 0));
+ 	mutex_unlock(&ov8856->mutex);
+ 

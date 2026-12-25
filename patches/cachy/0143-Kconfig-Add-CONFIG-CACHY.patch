@@ -1,0 +1,27 @@
+From 27443e059ece989ef430f677ed102421a324aa02 Mon Sep 17 00:00:00 2001
+From: Eric Naim <dnaim@cachyos.org>
+Date: Wed, 25 Mar 2026 03:38:24 +0800
+Subject: [PATCH] Kconfig: Add CONFIG_CACHY
+
+This will be used later on for the tweaks made to kernel.
+
+Signed-off-by: Eric Naim <dnaim@cachyos.org>
+---
+ init/Kconfig | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/init/Kconfig b/init/Kconfig
+index c8a7cfa60a6ea4..42346bd0628282 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -23,6 +23,10 @@ config THREAD_INFO_IN_TASK
+ 
+ menu "General setup"
+ 
++config CACHY
++	bool "Kernel tweaks by CachyOS"
++	default y
++
+ config BROKEN
+ 	bool
+ 	help

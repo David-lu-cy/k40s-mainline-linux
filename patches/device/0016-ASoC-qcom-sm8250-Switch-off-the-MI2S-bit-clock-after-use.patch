@@ -1,0 +1,162 @@
+From 8ac5cb208b86c2a76222149ae59740f18d49e3de Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:08 +0500
+Subject: [PATCH] ASoC: qcom: sm8250: Switch off the MI2S bit clock after use
+
+The DSP counts the requests for a clock. The machine driver makes one for
+each stream but never takes it back, so the clock runs forever after the
+first sound, and the DSP refuses any other rate for it.
+
+The branches for the MI2S dais only differ in the ID of the clock. Move
+that into a function that both startup and shutdown can use. Also set the
+format of all the codecs on a link, not only of the first one.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ sound/soc/qcom/sm8250.c | 111 +++++++++++++++++-----------------------
+ 1 file changed, 48 insertions(+), 63 deletions(-)
+
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+index d0015e5f525761..2793c40a1c8ef7 100644
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -65,6 +65,29 @@ static void sm8250_snd_exit(struct snd_soc_pcm_runtime *rtd)
+ 
+ }
+ 
++/* Bit clock of an MI2S dai, or a negative error for other dais */
++static int sm8250_mi2s_clk_id(struct snd_soc_dai *cpu_dai)
++{
++	switch (cpu_dai->id) {
++	case PRIMARY_MI2S_RX:
++		return Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT;
++	case SECONDARY_MI2S_RX:
++		return Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT;
++	case TERTIARY_MI2S_RX:
++		return Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT;
++	case QUINARY_MI2S_RX:
++		return Q6AFE_LPASS_CLK_ID_QUI_MI2S_IBIT;
++	case SENARY_MI2S_RX:
++		return Q6AFE_LPASS_CLK_ID_SEN_MI2S_IBIT;
++	case LPI_MI2S_RX_0:
++		return Q6AFE_LPASS_CLK_ID_INT0_MI2S_IBIT;
++	case LPI_MI2S_TX_3:
++		return Q6AFE_LPASS_CLK_ID_INT3_MI2S_IBIT;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 				     struct snd_pcm_hw_params *params)
+ {
+@@ -83,76 +106,38 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 
+ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
+ {
+-	unsigned int fmt = SND_SOC_DAIFMT_BP_FP;
+-	unsigned int codec_dai_fmt = SND_SOC_DAIFMT_BC_FC;
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+-	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	struct snd_soc_dai *codec_dai;
++	int clk_id = sm8250_mi2s_clk_id(cpu_dai);
++	int i;
+ 
+-	switch (cpu_dai->id) {
+-	case PRIMARY_MI2S_RX:
+-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai,
+-			Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT,
+-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+-		snd_soc_dai_set_fmt(cpu_dai, fmt);
+-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+-		break;
+-	case SECONDARY_MI2S_RX:
+-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai,
+-			Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT,
+-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+-		snd_soc_dai_set_fmt(cpu_dai, fmt);
+-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+-		break;
+-	case TERTIARY_MI2S_RX:
+-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai,
+-			Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,
+-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+-		snd_soc_dai_set_fmt(cpu_dai, fmt);
+-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+-		break;
+-	case QUINARY_MI2S_RX:
+-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai,
+-			Q6AFE_LPASS_CLK_ID_QUI_MI2S_IBIT,
+-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+-		snd_soc_dai_set_fmt(cpu_dai, fmt);
+-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+-		break;
+-	case SENARY_MI2S_RX:
+-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai,
+-			Q6AFE_LPASS_CLK_ID_SEN_MI2S_IBIT,
+-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+-		snd_soc_dai_set_fmt(cpu_dai, fmt);
+-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+-		break;
+-	case LPI_MI2S_RX_0:
+-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai,
+-			Q6AFE_LPASS_CLK_ID_INT0_MI2S_IBIT,
+-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+-		snd_soc_dai_set_fmt(cpu_dai, fmt);
+-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+-		break;
+-	case LPI_MI2S_TX_3:
+-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai,
+-			Q6AFE_LPASS_CLK_ID_INT3_MI2S_IBIT,
+-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_CAPTURE);
+-		snd_soc_dai_set_fmt(cpu_dai, fmt);
+-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+-		break;
+-	default:
+-		break;
++	if (clk_id >= 0) {
++		snd_soc_dai_set_sysclk(cpu_dai, clk_id, MI2S_BCLK_RATE,
++				       substream->stream);
++		snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_BP_FP);
++		for_each_rtd_codec_dais(rtd, i, codec_dai)
++			snd_soc_dai_set_fmt(codec_dai, SND_SOC_DAIFMT_BC_FC |
++					    SND_SOC_DAIFMT_NB_NF |
++					    SND_SOC_DAIFMT_I2S);
+ 	}
+ 
+ 	return qcom_snd_sdw_startup(substream);
+ }
+ 
++static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int clk_id = sm8250_mi2s_clk_id(cpu_dai);
++
++	qcom_snd_sdw_shutdown(substream);
++
++	/* The DSP counts the users of the clock */
++	if (clk_id >= 0)
++		snd_soc_dai_set_sysclk(cpu_dai, clk_id, 0, substream->stream);
++}
++
+ static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+@@ -173,7 +158,7 @@ static int sm8250_snd_hw_free(struct snd_pcm_substream *substream)
+ 
+ static const struct snd_soc_ops sm8250_be_ops = {
+ 	.startup = sm8250_snd_startup,
+-	.shutdown = qcom_snd_sdw_shutdown,
++	.shutdown = sm8250_snd_shutdown,
+ 	.hw_free = sm8250_snd_hw_free,
+ 	.prepare = sm8250_snd_prepare,
+ };

@@ -1,0 +1,615 @@
+From a26e164077b142852728b82e0c69543628f6b89d Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Sat, 5 Dec 2026 19:20:45 +0500
+Subject: [PATCH] ASoC: qdsp6: q6voice: Share the voice mailbox of an external
+ modem
+
+With an SDX55 on PCIe next to SM8250 the ADSP exchanges voice packets with
+the modem in a buffer of the host. Map 128 KiB for the ADSP, through the
+audio stream ID, and for the modem, through the device of its AUDIO_VOICE_0
+MHI channel. Like the downstream kernels, send
+VSS_IPKTEXG_CMD_SET_MAILBOX_MEMORY_CONFIG as soon as the modem offers that
+channel, not at the first call. Such a modem runs the call of its first
+subscription in the VSID 0x11C05000 session.
+
+Also route voice to RX_CODEC_DMA_RX_0 and from TX_CODEC_DMA_TX_3, and size
+the path runtime correctly.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ sound/soc/qcom/Kconfig                 |   1 +
+ sound/soc/qcom/qdsp6/Makefile          |   2 +-
+ sound/soc/qcom/qdsp6/q6mvm.c           |  14 +-
+ sound/soc/qcom/qdsp6/q6mvm.h           |   3 +-
+ sound/soc/qcom/qdsp6/q6voice-common.c  |  55 ++++-
+ sound/soc/qcom/qdsp6/q6voice-common.h  |   5 +
+ sound/soc/qcom/qdsp6/q6voice-dai.c     |  13 ++
+ sound/soc/qcom/qdsp6/q6voice-mailbox.c | 292 +++++++++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6voice-mailbox.h |   7 +
+ sound/soc/qcom/qdsp6/q6voice.c         |  14 +-
+ 10 files changed, 396 insertions(+), 10 deletions(-)
+ create mode 100644 sound/soc/qcom/qdsp6/q6voice-mailbox.c
+ create mode 100644 sound/soc/qcom/qdsp6/q6voice-mailbox.h
+
+diff --git a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
+index e4282cf03af5ca..8c0c80254ed565 100644
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -173,6 +173,7 @@ config SND_SOC_QDSP6_Q6VOICE_DAI
+ config SND_SOC_QDSP6_Q6VOICE
+ 	tristate "QDSP6 Q6Voice audio driver"
+ 	depends on SND_SOC_QDSP6
++	depends on MHI_BUS
+ 	select SND_SOC_QDSP6_Q6VOICE_DAI
+ 
+ config SND_SOC_MSM8996
+diff --git a/sound/soc/qcom/qdsp6/Makefile b/sound/soc/qcom/qdsp6/Makefile
+index 940b9ec19694ef..53b914e05671c8 100644
+--- a/sound/soc/qcom/qdsp6/Makefile
++++ b/sound/soc/qcom/qdsp6/Makefile
+@@ -12,7 +12,7 @@ obj-$(CONFIG_SND_SOC_QDSP6_ROUTING) += q6routing.o
+ obj-$(CONFIG_SND_SOC_QDSP6_ASM) += q6asm.o
+ obj-$(CONFIG_SND_SOC_QDSP6_ASM_DAI) += q6asm-dai.o
+ obj-$(CONFIG_SND_SOC_QDSP6_Q6VOICE) += q6cvp.o q6cvs.o q6mvm.o q6voice-common.o
+-obj-$(CONFIG_SND_SOC_QDSP6_Q6VOICE) += q6voice.o
++obj-$(CONFIG_SND_SOC_QDSP6_Q6VOICE) += q6voice.o q6voice-mailbox.o
+ obj-$(CONFIG_SND_SOC_QDSP6_Q6VOICE_DAI) += q6voice-dai.o
+ 
+ obj-$(CONFIG_SND_SOC_QDSP6_APM) += snd-q6apm.o
+diff --git a/sound/soc/qcom/qdsp6/q6mvm.c b/sound/soc/qcom/qdsp6/q6mvm.c
+index f1f8d520ba0d9b..b571a5987eb56e 100644
+--- a/sound/soc/qcom/qdsp6/q6mvm.c
++++ b/sound/soc/qcom/qdsp6/q6mvm.c
+@@ -46,11 +46,16 @@ struct vss_imvm_cmd_attach_vocproc_cmd {
+ #define VSS_IMVM_CMD_START_VOICE			0x00011190
+ #define VSS_IMVM_CMD_STOP_VOICE				0x00011192
+ 
+-static inline const char *q6mvm_session_name(enum q6voice_path_type path)
++static inline const char *q6mvm_session_name(enum q6voice_path_type path,
++					     bool external)
+ {
+ 	switch (path) {
+ 	case Q6VOICE_PATH_VOICE:
+-		return "default modem voice";
++		/*
++		 * An external modem runs the call of its first subscription
++		 * in the session of the first multimode VSID.
++		 */
++		return external ? "11C05000" : "default modem voice";
+ 	default:
+ 		return NULL;
+ 	}
+@@ -68,7 +73,8 @@ static int q6mvm_set_dual_control(struct q6voice_session *mvm)
+ 	return q6voice_common_send(mvm, &cmd.hdr);
+ }
+ 
+-struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path)
++struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path,
++					     bool external)
+ {
+ 	struct vss_imvm_cmd_create_control_session_cmd cmd;
+ 	struct q6voice_session *mvm;
+@@ -78,7 +84,7 @@ struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path)
+ 	cmd.hdr.pkt_size = sizeof(cmd);
+ 	cmd.hdr.opcode = VSS_IMVM_CMD_CREATE_PASSIVE_CONTROL_SESSION;
+ 
+-	session_name = q6mvm_session_name(path);
++	session_name = q6mvm_session_name(path, external);
+ 	if (session_name)
+ 		strscpy(cmd.name, session_name, sizeof(cmd.name));
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6mvm.h b/sound/soc/qcom/qdsp6/q6mvm.h
+index 51279eddb89b66..058e07ee5526fd 100644
+--- a/sound/soc/qcom/qdsp6/q6mvm.h
++++ b/sound/soc/qcom/qdsp6/q6mvm.h
+@@ -6,7 +6,8 @@
+ 
+ struct q6voice_session;
+ 
+-struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path);
++struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path,
++					     bool external);
+ 
+ int q6mvm_attach(struct q6voice_session *mvm, struct q6voice_session *cvp,
+ 		 bool state);
+diff --git a/sound/soc/qcom/qdsp6/q6voice-common.c b/sound/soc/qcom/qdsp6/q6voice-common.c
+index e0a5e4eea84e36..08d3c3246a2434 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-common.c
++++ b/sound/soc/qcom/qdsp6/q6voice-common.c
+@@ -161,6 +161,57 @@ q6voice_session_create(enum q6voice_service_type type,
+ }
+ EXPORT_SYMBOL_GPL(q6voice_session_create);
+ 
++/**
++ * q6voice_common_command() - Send a command that belongs to no session
++ * @type: service to send the command to
++ * @path: voice path the command is sent for (used to route the reply)
++ * @hdr: command to send
++ */
++int q6voice_common_command(enum q6voice_service_type type,
++			   enum q6voice_path_type path, struct apr_hdr *hdr)
++{
++	struct q6voice_service *svc;
++	struct q6voice_session *s;
++	unsigned long flags;
++	int ret;
++
++	spin_lock_irqsave(&q6voice_services_lock, flags);
++	svc = q6voice_services[type];
++	spin_unlock_irqrestore(&q6voice_services_lock, flags);
++	if (!svc)
++		return -ENODEV;
++
++	s = kzalloc_obj(*s);
++	if (!s)
++		return -ENOMEM;
++
++	s->dev = &svc->adev->dev;
++	s->svc = svc;
++	s->port = path;
++	s->control = true;
++	kref_init(&s->refcount);
++	spin_lock_init(&s->lock);
++	init_waitqueue_head(&s->wait);
++
++	spin_lock_irqsave(&svc->lock, flags);
++	if (svc->sessions[path]) {
++		spin_unlock_irqrestore(&svc->lock, flags);
++		kfree(s);
++		return -EBUSY;
++	}
++	svc->sessions[path] = s;
++	spin_unlock_irqrestore(&svc->lock, flags);
++
++	ret = q6voice_common_send(s, hdr);
++
++	/* There is no session to destroy */
++	s->handle = 0;
++	q6voice_session_release(s);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(q6voice_common_command);
++
+ static void q6voice_session_callback(struct q6voice_session *s,
+ 				     const struct apr_resp_pkt *data)
+ {
+@@ -181,7 +232,9 @@ static void q6voice_session_callback(struct q6voice_session *s,
+ 		return;
+ 	}
+ 
+-	if (!s->handle) {
++	if (s->control) {
++		/* Reply to a command outside of any session */
++	} else if (!s->handle) {
+ 		s->handle = data->hdr.src_port;
+ 	} else if (s->handle != data->hdr.src_port) {
+ 		spin_unlock_irqrestore(&s->lock, flags);
+diff --git a/sound/soc/qcom/qdsp6/q6voice-common.h b/sound/soc/qcom/qdsp6/q6voice-common.h
+index 48735a935c3fbb..d4d0779e65d974 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-common.h
++++ b/sound/soc/qcom/qdsp6/q6voice-common.h
+@@ -21,6 +21,8 @@ struct q6voice_session {
+ 
+ 	u16 port;
+ 	u16 handle;
++	/* Sends commands outside of any session */
++	bool control;
+ 
+ 	wait_queue_head_t wait;
+ 
+@@ -41,4 +43,7 @@ struct q6voice_session *q6voice_session_create(enum q6voice_service_type type,
+ 					       struct apr_hdr *hdr);
+ void q6voice_session_release(struct q6voice_session *s);
+ 
++int q6voice_common_command(enum q6voice_service_type type,
++			   enum q6voice_path_type path, struct apr_hdr *hdr);
++
+ #endif /*_Q6_VOICE_COMMON_H */
+diff --git a/sound/soc/qcom/qdsp6/q6voice-dai.c b/sound/soc/qcom/qdsp6/q6voice-dai.c
+index ee3cf11a9a047c..3383707bac374e 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-dai.c
++++ b/sound/soc/qcom/qdsp6/q6voice-dai.c
+@@ -121,6 +121,8 @@ static const struct snd_kcontrol_new voice_tx_mixer_controls[] = {
+ 		       q6voice_get_mixer, q6voice_put_mixer),
+ 	SOC_SINGLE_EXT("QUIN_MI2S_TX", QUINARY_MI2S_TX, 1, 1, 0,
+ 		       q6voice_get_mixer, q6voice_put_mixer),
++	SOC_SINGLE_EXT("TX_CODEC_DMA_TX_3", TX_CODEC_DMA_TX_3, 1, 1, 0,
++		       q6voice_get_mixer, q6voice_put_mixer),
+ };
+ 
+ static const struct snd_kcontrol_new primary_mi2s_rx_mixer_controls[] = {
+@@ -148,6 +150,11 @@ static const struct snd_kcontrol_new quinary_mi2s_rx_mixer_controls[] = {
+ 		       q6voice_get_mixer, q6voice_put_mixer)
+ };
+ 
++static const struct snd_kcontrol_new rx_codec_dma_rx_0_mixer_controls[] = {
++	SOC_SINGLE_EXT("CS-Voice", RX_CODEC_DMA_RX_0, 0, 1, 0,
++		       q6voice_get_mixer, q6voice_put_mixer)
++};
++
+ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
+ 	SND_SOC_DAPM_AIF_IN("CS-VOICE_DL1", "CS-VOICE Playback", 0, SND_SOC_NOPM, 0, 0),
+ 	SND_SOC_DAPM_AIF_OUT("CS-VOICE_UL1", "CS-VOICE Capture", 0, SND_SOC_NOPM, 0, 0),
+@@ -169,6 +176,9 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
+ 	SND_SOC_DAPM_MIXER("QUIN_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
+ 			   quinary_mi2s_rx_mixer_controls,
+ 			   ARRAY_SIZE(quinary_mi2s_rx_mixer_controls)),
++	SND_SOC_DAPM_MIXER("RX_CODEC_DMA_RX_0 Voice Mixer", SND_SOC_NOPM, 0, 0,
++			   rx_codec_dma_rx_0_mixer_controls,
++			   ARRAY_SIZE(rx_codec_dma_rx_0_mixer_controls)),
+ };
+ 
+ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
+@@ -177,6 +187,7 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
+ 	{ "CS-Voice Capture Mixer",	"TERT_MI2S_TX",	"TERT_MI2S_TX" },
+ 	{ "CS-Voice Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
+ 	{ "CS-Voice Capture Mixer",	"QUIN_MI2S_TX",	"QUIN_MI2S_TX" },
++	{ "CS-Voice Capture Mixer",	"TX_CODEC_DMA_TX_3", "TX_CODEC_DMA_TX_3" },
+ 	{ "CS-VOICE_UL1",		NULL,		"CS-Voice Capture Mixer" },
+ 
+ 	{ "PRI_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
+@@ -189,6 +200,8 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
+ 	{ "TERT_MI2S_RX",		NULL,		"TERT_MI2S_RX Voice Mixer" },
+ 	{ "QUAT_MI2S_RX",		NULL,		"QUAT_MI2S_RX Voice Mixer" },
+ 	{ "QUIN_MI2S_RX",		NULL,		"QUIN_MI2S_RX Voice Mixer" },
++	{ "RX_CODEC_DMA_RX_0 Voice Mixer", "CS-Voice",	"CS-VOICE_DL1" },
++	{ "RX_CODEC_DMA_RX_0",		NULL,		"RX_CODEC_DMA_RX_0 Voice Mixer" },
+ };
+ 
+ static unsigned int q6voice_reg_read(struct snd_soc_component *component,
+diff --git a/sound/soc/qcom/qdsp6/q6voice-mailbox.c b/sound/soc/qcom/qdsp6/q6voice-mailbox.c
+new file mode 100644
+index 00000000000000..07aacb6518b108
+--- /dev/null
++++ b/sound/soc/qcom/qdsp6/q6voice-mailbox.c
+@@ -0,0 +1,292 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Voice mailbox of an external modem on PCIe, such as the SDX55 next to SM8250.
++ *
++ * The ADSP and the modem exchange voice packets in a buffer in the memory of
++ * the host. The buffer is mapped for the ADSP (through the audio stream ID of
++ * the SMMU) and for the modem (through the SMMU of its PCIe controller), and
++ * the ADSP is told both addresses as soon as the modem offers its voice
++ * channel, before any call.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/gfp.h>
++#include <linux/mhi.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/sizes.h>
++#include <linux/workqueue.h>
++#include "q6voice-common.h"
++#include "q6voice-mailbox.h"
++
++#define VSS_IPKTEXG_CMD_SET_MAILBOX_MEMORY_CONFIG	0x0001333B
++
++struct vss_ipktexg_cmd_set_mailbox_memory_config {
++	struct apr_hdr hdr;
++	u64 adsp_addr;
++	u64 pcie_addr;
++	u32 size;
++} __packed;
++
++#define MAILBOX_SIZE	SZ_128K
++#define SID_MASK	0xf
++
++struct q6voice_mailbox {
++	struct device *dev;
++	struct page *pages;
++	dma_addr_t adsp_addr;
++	u64 sid_bits;
++};
++
++/* Protects everything below */
++static DEFINE_MUTEX(mailbox_lock);
++static struct q6voice_mailbox *mailbox;
++/* The voice channel of the modem and the buffer mapped for it */
++static struct mhi_device *voice_mhi;
++static dma_addr_t pcie_addr;
++static bool configured;
++
++static void q6voice_mailbox_work_fn(struct work_struct *work);
++static DECLARE_WORK(mailbox_work, q6voice_mailbox_work_fn);
++
++static void q6voice_mailbox_unmap(void)
++{
++	if (!pcie_addr)
++		return;
++
++	dma_unmap_page(voice_mhi->mhi_cntrl->cntrl_dev, pcie_addr,
++		       MAILBOX_SIZE, DMA_BIDIRECTIONAL);
++	pcie_addr = 0;
++}
++
++/* Called with mailbox_lock held */
++static int q6voice_mailbox_configure(void)
++{
++	struct vss_ipktexg_cmd_set_mailbox_memory_config cmd = {};
++	struct q6voice_mailbox *mb = mailbox;
++	struct device *pdev;
++	int ret;
++
++	if (!mb || !voice_mhi)
++		return -ENODEV;
++	if (configured)
++		return 0;
++
++	if (!pcie_addr) {
++		pdev = voice_mhi->mhi_cntrl->cntrl_dev;
++		pcie_addr = dma_map_page(pdev, mb->pages, 0, MAILBOX_SIZE,
++					 DMA_BIDIRECTIONAL);
++		if (dma_mapping_error(pdev, pcie_addr)) {
++			pcie_addr = 0;
++			return -ENOMEM;
++		}
++	}
++
++	cmd.hdr.pkt_size = sizeof(cmd);
++	cmd.hdr.opcode = VSS_IPKTEXG_CMD_SET_MAILBOX_MEMORY_CONFIG;
++	cmd.adsp_addr = mb->adsp_addr | mb->sid_bits;
++	cmd.pcie_addr = pcie_addr;
++	cmd.size = MAILBOX_SIZE;
++
++	ret = q6voice_common_command(Q6VOICE_SERVICE_MVM, Q6VOICE_PATH_VOICE,
++				     &cmd.hdr);
++	if (ret) {
++		dev_err(mb->dev, "failed to set mailbox: %d\n", ret);
++		return ret;
++	}
++
++	configured = true;
++	dev_info(mb->dev, "mailbox at %#llx (ADSP), %#llx (PCIe)\n",
++		 cmd.adsp_addr, cmd.pcie_addr);
++
++	return 0;
++}
++
++static void q6voice_mailbox_work_fn(struct work_struct *work)
++{
++	mutex_lock(&mailbox_lock);
++	q6voice_mailbox_configure();
++	mutex_unlock(&mailbox_lock);
++}
++
++/**
++ * q6voice_mailbox_setup() - Make sure the ADSP knows the voice mailbox
++ *
++ * Return: 1 if there is an external modem with a mailbox, 0 if there is no
++ * external modem, or a negative error code.
++ */
++int q6voice_mailbox_setup(void)
++{
++	int ret;
++
++	mutex_lock(&mailbox_lock);
++	if (!mailbox)
++		ret = 0;
++	else
++		ret = q6voice_mailbox_configure() ?: 1;
++	mutex_unlock(&mailbox_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(q6voice_mailbox_setup);
++
++static int q6voice_mailbox_mhi_probe(struct mhi_device *mhi_dev,
++				     const struct mhi_device_id *id)
++{
++	mutex_lock(&mailbox_lock);
++	if (voice_mhi) {
++		mutex_unlock(&mailbox_lock);
++		return -EBUSY;
++	}
++	voice_mhi = mhi_dev;
++	configured = false;
++	mutex_unlock(&mailbox_lock);
++
++	schedule_work(&mailbox_work);
++
++	return 0;
++}
++
++static void q6voice_mailbox_mhi_remove(struct mhi_device *mhi_dev)
++{
++	cancel_work_sync(&mailbox_work);
++
++	mutex_lock(&mailbox_lock);
++	if (voice_mhi == mhi_dev) {
++		q6voice_mailbox_unmap();
++		voice_mhi = NULL;
++		configured = false;
++	}
++	mutex_unlock(&mailbox_lock);
++}
++
++static const struct mhi_device_id q6voice_mailbox_mhi_ids[] = {
++	{ .chan = "AUDIO_VOICE_0" },
++	{}
++};
++MODULE_DEVICE_TABLE(mhi, q6voice_mailbox_mhi_ids);
++
++static struct mhi_driver q6voice_mailbox_mhi_driver = {
++	.id_table = q6voice_mailbox_mhi_ids,
++	.probe = q6voice_mailbox_mhi_probe,
++	.remove = q6voice_mailbox_mhi_remove,
++	.driver.name = "q6voice-mailbox",
++};
++
++static int q6voice_mailbox_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct of_phandle_args args;
++	struct q6voice_mailbox *mb;
++	int ret;
++
++	mb = devm_kzalloc(dev, sizeof(*mb), GFP_KERNEL);
++	if (!mb)
++		return -ENOMEM;
++
++	mb->dev = dev;
++
++	ret = of_parse_phandle_with_args(dev->of_node, "iommus", "#iommu-cells",
++					 0, &args);
++	if (ret)
++		return dev_err_probe(dev, ret, "no stream ID\n");
++	of_node_put(args.np);
++	mb->sid_bits = (u64)(args.args[0] & SID_MASK) << 32;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	mb->pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(MAILBOX_SIZE));
++	if (!mb->pages)
++		return -ENOMEM;
++
++	mb->adsp_addr = dma_map_page(dev, mb->pages, 0, MAILBOX_SIZE,
++				     DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(dev, mb->adsp_addr)) {
++		ret = -ENOMEM;
++		goto err_pages;
++	}
++
++	mutex_lock(&mailbox_lock);
++	if (mailbox) {
++		mutex_unlock(&mailbox_lock);
++		ret = -EBUSY;
++		goto err_unmap;
++	}
++	mailbox = mb;
++	/* A new ADSP has to hear about the mailbox again */
++	configured = false;
++	mutex_unlock(&mailbox_lock);
++
++	platform_set_drvdata(pdev, mb);
++	schedule_work(&mailbox_work);
++
++	return 0;
++
++err_unmap:
++	dma_unmap_page(dev, mb->adsp_addr, MAILBOX_SIZE, DMA_BIDIRECTIONAL);
++err_pages:
++	__free_pages(mb->pages, get_order(MAILBOX_SIZE));
++	return ret;
++}
++
++static void q6voice_mailbox_remove(struct platform_device *pdev)
++{
++	struct q6voice_mailbox *mb = platform_get_drvdata(pdev);
++
++	cancel_work_sync(&mailbox_work);
++
++	mutex_lock(&mailbox_lock);
++	if (voice_mhi)
++		q6voice_mailbox_unmap();
++	mailbox = NULL;
++	configured = false;
++	mutex_unlock(&mailbox_lock);
++
++	dma_unmap_page(&pdev->dev, mb->adsp_addr, MAILBOX_SIZE, DMA_BIDIRECTIONAL);
++	__free_pages(mb->pages, get_order(MAILBOX_SIZE));
++}
++
++static const struct of_device_id q6voice_mailbox_of_match[] = {
++	{ .compatible = "qcom,q6voice-mailbox" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, q6voice_mailbox_of_match);
++
++static struct platform_driver q6voice_mailbox_driver = {
++	.probe = q6voice_mailbox_probe,
++	.remove = q6voice_mailbox_remove,
++	.driver = {
++		.name = "q6voice-mailbox",
++		.of_match_table = q6voice_mailbox_of_match,
++	},
++};
++
++static int __init q6voice_mailbox_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&q6voice_mailbox_driver);
++	if (ret)
++		return ret;
++
++	ret = mhi_driver_register(&q6voice_mailbox_mhi_driver);
++	if (ret)
++		platform_driver_unregister(&q6voice_mailbox_driver);
++
++	return ret;
++}
++module_init(q6voice_mailbox_init);
++
++static void __exit q6voice_mailbox_exit(void)
++{
++	mhi_driver_unregister(&q6voice_mailbox_mhi_driver);
++	platform_driver_unregister(&q6voice_mailbox_driver);
++}
++module_exit(q6voice_mailbox_exit);
++
++MODULE_DESCRIPTION("Q6Voice mailbox of an external modem");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/qcom/qdsp6/q6voice-mailbox.h b/sound/soc/qcom/qdsp6/q6voice-mailbox.h
+new file mode 100644
+index 00000000000000..d0bee1fabdc9a7
+--- /dev/null
++++ b/sound/soc/qcom/qdsp6/q6voice-mailbox.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _Q6_VOICE_MAILBOX_H
++#define _Q6_VOICE_MAILBOX_H
++
++int q6voice_mailbox_setup(void);
++
++#endif /* _Q6_VOICE_MAILBOX_H */
+diff --git a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
+index d5751905a731ef..636ba4616e6d90 100644
+--- a/sound/soc/qcom/qdsp6/q6voice.c
++++ b/sound/soc/qcom/qdsp6/q6voice.c
+@@ -12,6 +12,7 @@
+ #include "q6cvs.h"
+ #include "q6mvm.h"
+ #include "q6voice-common.h"
++#include "q6voice-mailbox.h"
+ 
+ struct q6voice_path_runtime {
+ 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
+@@ -37,13 +38,20 @@ static int q6voice_path_start(struct q6voice_path *p)
+ {
+ 	struct device *dev = p->v->dev;
+ 	struct q6voice_session *mvm, *cvp;
++	bool external;
+ 	int ret;
+ 
+-	dev_dbg(dev, "start path %d\n", p->type);
++	dev_info(dev, "start path %d\n", p->type);
++
++	/* An external modem needs the mailbox before each call */
++	ret = q6voice_mailbox_setup();
++	if (ret < 0)
++		return ret;
++	external = ret > 0;
+ 
+ 	mvm = p->runtime->sessions[Q6VOICE_SERVICE_MVM];
+ 	if (!mvm) {
+-		mvm = q6mvm_session_create(p->type);
++		mvm = q6mvm_session_create(p->type, external);
+ 		if (IS_ERR(mvm))
+ 			return PTR_ERR(mvm);
+ 		p->runtime->sessions[Q6VOICE_SERVICE_MVM] = mvm;
+@@ -95,7 +103,7 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
+ 
+ 	mutex_lock(&p->lock);
+ 	if (!p->runtime) {
+-		p->runtime = kzalloc(sizeof(*p), GFP_KERNEL);
++		p->runtime = kzalloc_obj(*p->runtime);
+ 		if (!p->runtime) {
+ 			ret = -ENOMEM;
+ 			goto out;

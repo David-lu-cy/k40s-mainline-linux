@@ -45,6 +45,20 @@
 - **GitHub Actions 云端构建**：在 **Actions → Build Redmi K40S (munch) Mainline Linux 7.4 → Run workflow** 触发，`build-kernel` 与 `build-base-rootfs` 并行执行。
 - **本地跨架构构建前置条件**：在 `arm64` Linux 宿主机可直接运行各构建脚本；若在 `x86_64` Linux 宿主机本地运行 `scripts/build_rootfs.sh`，需预先安装 `qemu-user-static` 与 `binfmt-support` 以支持 `arm64` `debootstrap` / `chroot`。
 
+### 3.1 内核来源与补丁组
+
+内核 = **kernel.org stable 仓库的固定标签**（默认 `v7.4`，SHA 强制校验）+ 本仓库 `patches/` 下的补丁，按文件名 `NNNN` 全局顺序 `git am`：
+
+| 补丁组 | 内容 | 默认 |
+| :--- | :--- | :--- |
+| `patches/device` | munch 硬件支持（面板、触控、充电、音频、SDX55M、相机、QSEECOM、指纹、q6voice）+ `munch_defconfig` | ✅ 必选 |
+| `patches/cachy` | CachyOS 调度/内存调优 + BORE（改善远程桌面等交互延迟；构建时强制关闭 `-O3`） | ✅ |
+| `patches/mglru` | 树外 MGLRU-FG 与 zram 重构（改动核心内存管理，风险较高） | ❌ |
+
+补丁导出自 `olzhas0986/linux@34ef473`（基于 7.4-rc8）。跟进 `v7.4.y`：在 Run workflow 填入新的 `kernel_tag` 与对应 `kernel_sha`（或修改 `scripts/resolve_kernel_source.sh` 中的默认值），补丁冲突时只需 rebase 对应补丁组。
+
+构建同时启用：Qualcomm 硬件看门狗（systemd `RuntimeWatchdogSec=30s`）、软/硬死锁 panic + 10 秒自动重启、5G `rmnet_data0` 出口 CAKE 队列（未设带宽，可按实测上行 ~90% 手动 `tc qdisc change dev rmnet_data0 root cake bandwidth 40Mbit`）、BTF（可直接用 `bpftrace`）。
+
 ---
 
 ## 四、本机签名固件提取与打包说明

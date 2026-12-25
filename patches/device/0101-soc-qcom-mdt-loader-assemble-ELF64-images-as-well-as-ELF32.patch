@@ -1,0 +1,323 @@
+From 70a3ff750c4cfa895a70cad1b935bd1a07dfee69 Mon Sep 17 00:00:00 2001
+From: Sam Day <me@samcday.com>
+Date: Fri, 11 Sep 2026 09:31:00 +1000
+Subject: [PATCH] soc: qcom: mdt_loader: assemble ELF64 images as well as ELF32
+
+The QSEECOM image path has to accept both ARM and AArch64 trusted
+applications, such as the ELF64 images on Google Sargo, but
+qcom_mdt_get_image_size() and qcom_mdt_read_image() only understand
+ELF32 headers.
+
+Support validated little-endian ELF32 and ELF64 contiguous image
+assembly. Check the ELF identification, the class-specific header and
+program-header entry sizes, and that the program-header table lies
+within the file, reading every field with unaligned little-endian
+accessors. Reject a segment whose offset and size overflow, and treat
+the image as split when a segment extends past the end of the .mdt.
+
+The split form is the MDT followed by all segment payloads in
+program-header order, including the authentication metadata, and its
+size is checked for overflow. Each segment is read from the .bNN file
+derived from the .mdt name straight into the destination buffer, and
+must be exactly the size its program header declares.
+
+The remoteproc loading path is unchanged.
+
+[Split out of commit 789eb5b22a48
+("tee: qseecom: support Sargo ELF64 images and harden session lifetimes")
+on samcday/linux.]
+
+Assisted-by: Codex:GPT-6
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/soc/qcom/mdt_loader.c | 229 +++++++++++++++++++++-------------
+ 1 file changed, 140 insertions(+), 89 deletions(-)
+
+diff --git a/drivers/soc/qcom/mdt_loader.c b/drivers/soc/qcom/mdt_loader.c
+index 2559a76d7791d9..e81e5e4a30c1af 100644
+--- a/drivers/soc/qcom/mdt_loader.c
++++ b/drivers/soc/qcom/mdt_loader.c
+@@ -15,6 +15,8 @@
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/overflow.h>
++#include <linux/unaligned.h>
+ #include <linux/firmware/qcom/qcom_pas.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+@@ -53,20 +55,6 @@ static bool mdt_header_valid(const struct firmware *fw)
+ 	return true;
+ }
+ 
+-/*
+- * Does this segment contribute bytes to the image file?
+- *
+- * A different question from mdt_phdr_loadable(), which asks whether a segment
+- * is placed into the target memory region. A hash segment is not placed there
+- * -- it is metadata, handled by qcom_mdt_read_metadata() -- but it is very much
+- * part of the file, as is anything else carrying payload. Consumers that
+- * reassemble the image rather than load it want this one.
+- */
+-static bool mdt_phdr_has_payload(const struct elf32_phdr *phdr)
+-{
+-	return phdr->p_filesz;
+-}
+-
+ static bool mdt_phdr_loadable(const struct elf32_phdr *phdr)
+ {
+ 	if (phdr->p_type != PT_LOAD)
+@@ -182,115 +170,178 @@ static bool qcom_mdt_bins_are_split(const struct firmware *fw)
+ 	return false;
+ }
+ 
+-/**
+- * qcom_mdt_get_image_size() - size of the image as one contiguous blob
+- * @fw:		firmware object for the mdt file
+- *
+- * Some Qualcomm firmware loaders -- QSEECOM's application loader among them --
+- * take the whole image as a single buffer, the mdt followed by the segment
+- * payloads, rather than having the segments placed at their physical
+- * addresses. This returns the size such a buffer needs.
+- *
+- * Deliberately not qcom_mdt_get_size(), which reports the span from the lowest
+- * to the highest p_paddr: that is the memory region a remoteproc needs, and it
+- * bears no relation to how much file there is.
+- *
+- * Return: size in bytes, or negative errno on failure.
+- */
+-ssize_t qcom_mdt_get_image_size(const struct firmware *fw)
++/* The QSEECOM image path accepts both ARM and AArch64 trusted apps. */
++struct qcom_mdt_image {
++	u64 phoff;
++	u16 phnum;
++	u16 phentsize;
++	bool elf64;
++	bool split;
++};
++
++static void qcom_mdt_image_segment(const struct firmware *fw,
++				   const struct qcom_mdt_image *image,
++				   unsigned int index, u64 *offset, u64 *size)
+ {
+-	const struct elf32_phdr *phdrs;
+-	const struct elf32_hdr *ehdr;
+-	size_t size;
+-	int i;
++	const u8 *ph = fw->data + image->phoff + index * image->phentsize;
+ 
+-	if (!mdt_header_valid(fw))
+-		return -EINVAL;
++	if (image->elf64) {
++		*offset = get_unaligned_le64(ph + offsetof(struct elf64_phdr, p_offset));
++		*size = get_unaligned_le64(ph + offsetof(struct elf64_phdr, p_filesz));
++	} else {
++		*offset = get_unaligned_le32(ph + offsetof(struct elf32_phdr, p_offset));
++		*size = get_unaligned_le32(ph + offsetof(struct elf32_phdr, p_filesz));
++	}
++}
+ 
+-	/* A single-file image already is the blob. */
+-	if (!qcom_mdt_bins_are_split(fw))
+-		return fw->size;
++static int qcom_mdt_image_headers(const struct firmware *fw,
++				  struct qcom_mdt_image *image)
++{
++	const u8 *data = fw->data;
++	u64 end, offset, size;
++	unsigned int i;
+ 
+-	ehdr = (struct elf32_hdr *)fw->data;
+-	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
++	if (fw->size < EI_NIDENT || memcmp(data, ELFMAG, SELFMAG) ||
++	    data[EI_DATA] != ELFDATA2LSB || data[EI_VERSION] != EV_CURRENT)
++		return -EINVAL;
++
++	memset(image, 0, sizeof(*image));
++	switch (data[EI_CLASS]) {
++	case ELFCLASS32:
++		if (fw->size < sizeof(struct elf32_hdr))
++			return -EINVAL;
++		image->phoff = get_unaligned_le32(data + offsetof(struct elf32_hdr, e_phoff));
++		image->phnum = get_unaligned_le16(data + offsetof(struct elf32_hdr, e_phnum));
++		image->phentsize =
++			get_unaligned_le16(data + offsetof(struct elf32_hdr, e_phentsize));
++		if (image->phentsize != sizeof(struct elf32_phdr))
++			return -EINVAL;
++		break;
++	case ELFCLASS64:
++		if (fw->size < sizeof(struct elf64_hdr))
++			return -EINVAL;
++		image->elf64 = true;
++		image->phoff = get_unaligned_le64(data + offsetof(struct elf64_hdr, e_phoff));
++		image->phnum = get_unaligned_le16(data + offsetof(struct elf64_hdr, e_phnum));
++		image->phentsize =
++			get_unaligned_le16(data + offsetof(struct elf64_hdr, e_phentsize));
++		if (image->phentsize != sizeof(struct elf64_phdr))
++			return -EINVAL;
++		break;
++	default:
++		return -EINVAL;
++	}
+ 
+-	size = fw->size;
++	if (!image->phnum ||
++	    check_add_overflow(image->phoff,
++			       (u64)image->phnum * image->phentsize, &end) ||
++	    end > fw->size)
++		return -EINVAL;
+ 
+-	for (i = 0; i < ehdr->e_phnum; i++) {
+-		if (!mdt_phdr_has_payload(&phdrs[i]))
++	for (i = 0; i < image->phnum; i++) {
++		qcom_mdt_image_segment(fw, image, i, &offset, &size);
++		if (!size)
+ 			continue;
+-
+-		if (size + phdrs[i].p_filesz < size)
++		if (check_add_overflow(offset, size, &end))
+ 			return -EINVAL;
+-
+-		size += phdrs[i].p_filesz;
++		if (end > fw->size)
++			image->split = true;
+ 	}
++	return 0;
++}
++
++/**
++ * qcom_mdt_get_image_size() - size of a contiguous QSEECOM image
++ * @fw: firmware containing the MDT header or a complete ELF image
++ *
++ * The split form contains the MDT followed by all segment payloads in
++ * program-header order, including the authentication metadata. Both ELF
++ * classes are accepted without changing the remoteproc loading path.
++ *
++ * Return: assembled size, or a negative errno.
++ */
++ssize_t qcom_mdt_get_image_size(const struct firmware *fw)
++{
++	struct qcom_mdt_image image;
++	u64 size = fw->size, offset, segment_size;
++	unsigned int i;
++	int ret;
+ 
++	ret = qcom_mdt_image_headers(fw, &image);
++	if (ret)
++		return ret;
++
++	if (image.split) {
++		for (i = 0; i < image.phnum; i++) {
++			qcom_mdt_image_segment(fw, &image, i, &offset, &segment_size);
++			if (check_add_overflow(size, segment_size, &size))
++				return -EOVERFLOW;
++		}
++	}
++	if (size > SSIZE_MAX)
++		return -EOVERFLOW;
+ 	return size;
+ }
+ EXPORT_SYMBOL_GPL(qcom_mdt_get_image_size);
+ 
+ /**
+- * qcom_mdt_read_image() - assemble the image as one contiguous blob
+- * @dev:	device handle to associate resources with
+- * @fw:		firmware object for the mdt file
+- * @fw_name:	name of the firmware, for construction of segment file names
+- * @mem:	buffer to assemble into
+- * @mem_size:	size of @mem, at least qcom_mdt_get_image_size()
+- *
+- * Copies the mdt and then every segment that has one, in program-header order,
+- * one after another. This is the layout QSEECOM's application loader expects,
+- * and it is not the layout qcom_mdt_load() produces -- that one places
+- * segments at their p_paddr, which for some images is not a usable file layout
+- * at all: a segment may declare p_offset 0, overlapping the headers, and two
+- * segments may declare the same p_offset.
++ * qcom_mdt_read_image() - assemble the contiguous QSEECOM image
++ * @dev: requesting device
++ * @fw: MDT firmware object
++ * @fw_name: MDT filename used to derive segment filenames
++ * @mem: destination buffer
++ * @mem_size: destination capacity
+  *
+- * Selected by mdt_phdr_has_payload() rather than mdt_phdr_loadable(): this is
+- * not a loading operation, so the question is which segments are part of the
+- * file, not which are placed in memory. The hash in particular is skipped by
+- * the latter but belongs here -- the secure world is handed the image whole and
+- * authenticates it whole, so dropping a segment shifts everything after it and
+- * the image is rejected.
+- *
+- * Return: number of bytes assembled, or negative errno on failure.
++ * Return: bytes written, or a negative errno.
+  */
+ ssize_t qcom_mdt_read_image(struct device *dev, const struct firmware *fw,
+-			    const char *fw_name, void *mem, size_t mem_size)
++			  const char *fw_name, void *mem, size_t mem_size)
+ {
+-	const struct elf32_phdr *phdrs;
+-	const struct elf32_hdr *ehdr;
+-	size_t off;
++	struct qcom_mdt_image image;
++	const struct firmware *segment;
++	u64 offset, size;
++	size_t written, name_len = strlen(fw_name);
++	unsigned int i;
+ 	ssize_t ret;
+-	int i;
+ 
+ 	ret = qcom_mdt_get_image_size(fw);
+ 	if (ret < 0)
+ 		return ret;
+-
+ 	if (mem_size < (size_t)ret)
+ 		return -ENOSPC;
++	ret = qcom_mdt_image_headers(fw, &image);
++	if (ret)
++		return ret;
+ 
+ 	memcpy(mem, fw->data, fw->size);
++	written = fw->size;
++	if (!image.split)
++		return written;
++	if (name_len < 4 || strcmp(fw_name + name_len - 4, ".mdt"))
++		return -EINVAL;
+ 
+-	if (!qcom_mdt_bins_are_split(fw))
+-		return fw->size;
+-
+-	ehdr = (struct elf32_hdr *)fw->data;
+-	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+-	off = fw->size;
++	for (i = 0; i < image.phnum; i++) {
++		char *name;
+ 
+-	for (i = 0; i < ehdr->e_phnum; i++) {
+-		if (!mdt_phdr_has_payload(&phdrs[i]))
++		qcom_mdt_image_segment(fw, &image, i, &offset, &size);
++		if (!size)
+ 			continue;
+-
+-		ret = mdt_load_split_segment(mem + off, phdrs, i, fw_name, dev);
++		name = kasprintf(GFP_KERNEL, "%.*s.b%02u", (int)name_len - 4,
++				 fw_name, i);
++		if (!name)
++			return -ENOMEM;
++		ret = request_firmware_into_buf(&segment, name, dev,
++						mem + written, size);
++		kfree(name);
+ 		if (ret)
+ 			return ret;
+-
+-		off += phdrs[i].p_filesz;
++		ret = segment->size == size ? 0 : -EINVAL;
++		release_firmware(segment);
++		if (ret)
++			return ret;
++		written += size;
+ 	}
+-
+-	return off;
++	return written;
+ }
+ EXPORT_SYMBOL_GPL(qcom_mdt_read_image);
+ 

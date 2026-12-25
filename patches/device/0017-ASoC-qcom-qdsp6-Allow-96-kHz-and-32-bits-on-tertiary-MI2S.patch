@@ -1,0 +1,68 @@
+From 3ba1e46ce0d70e37fde5dc7e540d276eacedacec Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:08 +0500
+Subject: [PATCH] ASoC: qcom: qdsp6: Allow 96 kHz and 32 bits on tertiary MI2S
+
+Both the interface and the DSP support it. The routing driver silently kept
+the previous sample size for 32 bits.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ sound/soc/qcom/qdsp6/q6dsp-lpass-ports.c | 15 +++++++++------
+ sound/soc/qcom/qdsp6/q6routing.c         |  3 +++
+ 2 files changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6dsp-lpass-ports.c b/sound/soc/qcom/qdsp6/q6dsp-lpass-ports.c
+index f422346a50c694..ec93695f12938d 100644
+--- a/sound/soc/qcom/qdsp6/q6dsp-lpass-ports.c
++++ b/sound/soc/qcom/qdsp6/q6dsp-lpass-ports.c
+@@ -442,12 +442,14 @@ static struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
+ 		.playback = {
+ 			.stream_name = "Tertiary MI2S Playback",
+ 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
+-				 SNDRV_PCM_RATE_16000,
+-			.formats = SNDRV_PCM_FMTBIT_S16_LE,
++				 SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_96000,
++			.formats = SNDRV_PCM_FMTBIT_S16_LE |
++				   SNDRV_PCM_FMTBIT_S24_LE |
++				   SNDRV_PCM_FMTBIT_S32_LE,
+ 			.channels_min = 1,
+ 			.channels_max = 8,
+ 			.rate_min =     8000,
+-			.rate_max =     48000,
++			.rate_max =     96000,
+ 		},
+ 		.name = "TERT_MI2S_RX",
+ 		.id = TERTIARY_MI2S_RX,
+@@ -455,13 +457,14 @@ static struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
+ 		.capture = {
+ 			.stream_name = "Tertiary MI2S Capture",
+ 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
+-				 SNDRV_PCM_RATE_16000,
++				 SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_96000,
+ 			.formats = SNDRV_PCM_FMTBIT_S16_LE |
+-				   SNDRV_PCM_FMTBIT_S24_LE,
++				   SNDRV_PCM_FMTBIT_S24_LE |
++				   SNDRV_PCM_FMTBIT_S32_LE,
+ 			.channels_min = 1,
+ 			.channels_max = 8,
+ 			.rate_min =     8000,
+-			.rate_max =     48000,
++			.rate_max =     96000,
+ 		},
+ 		.id = TERTIARY_MI2S_TX,
+ 		.name = "TERT_MI2S_TX",
+diff --git a/sound/soc/qcom/qdsp6/q6routing.c b/sound/soc/qcom/qdsp6/q6routing.c
+index ea511200c8d72c..30e57b96e16b66 100644
+--- a/sound/soc/qcom/qdsp6/q6routing.c
++++ b/sound/soc/qcom/qdsp6/q6routing.c
+@@ -1170,6 +1170,9 @@ static int routing_hw_params(struct snd_soc_component *component,
+ 	case SNDRV_PCM_FORMAT_S24_LE:
+ 			session->bits_per_sample = 24;
+ 		break;
++	case SNDRV_PCM_FORMAT_S32_LE:
++			session->bits_per_sample = 32;
++		break;
+ 	default:
+ 		break;
+ 	}
