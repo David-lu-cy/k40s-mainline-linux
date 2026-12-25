@@ -3,15 +3,26 @@ set -euo pipefail
 
 WORK_DIR="${1:-build}"
 KERNEL_GIT_URL="${KERNEL_GIT_URL:-https://github.com/olzhas0986/linux.git}"
-KERNEL_REF="${KERNEL_REF:-munch}"
+DEFAULT_KERNEL_SHA="34ef473d9e33f7e44e675f58544547862d279390"
+KERNEL_REF="${KERNEL_REF:-$DEFAULT_KERNEL_SHA}"
 
 mkdir -p "$WORK_DIR"
 WORK_DIR="$(cd "$WORK_DIR" && pwd)"
 LINUX_DIR="$WORK_DIR/linux"
 
 rm -rf "$LINUX_DIR"
-echo "==> Cloning Redmi K40S (munch) mainline kernel: $KERNEL_GIT_URL (branch: $KERNEL_REF)..."
-git clone --depth=1 --branch "$KERNEL_REF" "$KERNEL_GIT_URL" "$LINUX_DIR"
+mkdir -p "$LINUX_DIR"
+echo "==> Fetching Redmi K40S (munch) mainline kernel: $KERNEL_GIT_URL (ref: $KERNEL_REF)..."
+git -C "$LINUX_DIR" init -q
+git -C "$LINUX_DIR" remote add origin "$KERNEL_GIT_URL"
+git -C "$LINUX_DIR" fetch --depth=1 origin "$KERNEL_REF"
+git -C "$LINUX_DIR" checkout -q FETCH_HEAD
+ACTUAL_KERNEL_SHA="$(git -C "$LINUX_DIR" rev-parse HEAD)"
+if [[ "$KERNEL_REF" =~ ^[0-9a-f]{40}$ && "$ACTUAL_KERNEL_SHA" != "$KERNEL_REF" ]]; then
+  echo "ERROR: Kernel commit mismatch: expected $KERNEL_REF, got $ACTUAL_KERNEL_SHA" >&2
+  exit 1
+fi
+echo "==> Checked out kernel commit: $ACTUAL_KERNEL_SHA"
 
 echo "==> Loading native munch_defconfig (BORE scheduler + MGLRU + L11R 120Hz + FT3658U + SDX55M)..."
 make -C "$LINUX_DIR" ARCH=arm64 munch_defconfig
@@ -75,7 +86,15 @@ CFG="$LINUX_DIR/scripts/config"
   --module NFT_NAT \
   --module NFT_MASQ \
   --module NETFILTER_XT_TARGET_MASQUERADE \
-  --module TUN
+  --module TUN \
+  --enable TCP_CONG_BBR \
+  --enable NET_SCH_FQ \
+  --enable FTRACE \
+  --enable FUNCTION_TRACER \
+  --enable DYNAMIC_FTRACE \
+  --enable KPROBES \
+  --enable BPF_SYSCALL \
+  --enable BPF_JIT
 
 make -C "$LINUX_DIR" ARCH=arm64 olddefconfig
 test -f "$LINUX_DIR/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts"

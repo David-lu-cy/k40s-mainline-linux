@@ -2,58 +2,86 @@
 
 > 把 **Redmi K40S / POCO F4（`munch`，骁龙 870）** 刷成一台独占整机的 **主线 Linux 7.4（Debian 13）** 小型服务器 / 触控仪表盘，不再保留 Android。
 
-| | |
+| 项目 | 规格 |
 | :--- | :--- |
 | 设备 | Redmi K40S / POCO F4（`munch`，SM8250-AC，12 GB RAM + 256 GB UFS 3.1） |
-| 系统 | Debian 13 `trixie` arm64，主线 Linux 7.4（BORE 调度器 + MGLRU + ZSTD-ZRAM） |
-| 启动链 | 原厂 XBL/ABL → EDK2 UEFI（`boot_a`/`boot_b`）→ GRUB（`super`）→ ext4 根分区（`userdata`） |
-| 联网 | USB 网卡（`172.16.42.1`）、Wi-Fi、联通 5G SA 双栈 + 短信 |
-| 界面 | 横屏 OLED 触控仪表盘（`:8090`），也可做无头服务器 |
+| 系统 | Debian 13 `trixie` arm64，主线 Linux 7.4（BORE + MGLRU + TCP BBR/`fq` + FTRACE/eBPF + 4 GiB ZSTD-ZRAM） |
+| 启动链 | 原厂 XBL/ABL → EDK2 UEFI（`boot_a`/`boot_b`）→ GRUB（`super`）→ ext4 根分区（`userdata`，`fast_commit` + `fstrim`） |
+| 联网 | USB NCM 网卡（`172.16.42.1`）与 Type-C OTG 双角色切换、Wi-Fi 6、5G SA 双栈（多运营商自动 APN）+ IMS 短信 |
+| 界面 | 横屏 60Hz OLED 触控仪表盘（`:8090`，非 `root` 降权 + Bearer Token 鉴权 + `wlopm` 真熄屏），可选 `headless-server` |
 
 ---
 
-## 一、这个项目是什么
+## 一、核心架构与安全特性
 
-一套**可在 GitHub Actions 上一键复现**的构建工程，产出三个可直接 `fastboot` 刷入的镜像：
+- **整机裸分区直挂**：不改动 GPT 分区表。原 `super` 分区（4096 扇区 FAT32，`LABEL=MUNCHEFI`）作为 UEFI/GRUB `/boot`，整块 `userdata`（约 224 GiB，`LABEL=LINUX_ROOT`）作为原生 `ext4` 根分区 `/`，首次启动自动扩容占满，启用 `fast_commit`、UFS `none` 调度器与定时 `fstrim.timer`。
+- **12 GB 内存完整映射**：使用 [`David-lu-cy/edk2-msm-munch`](https://github.com/David-lu-cy/edk2-msm-munch) 固定构建产物（锁死 Commit SHA 与 SHA256），追加 `0x200000000–0x380000000` 高位 DDR 映射，系统可见约 **11.2 GiB** 物理内存。
+- **USB Type-C OTG 双角色与 SLPI 稳定性处理**：DTB 保留 `dr_mode = "otg"`，接电脑自动作为 USB NCM 网卡（`172.16.42.1`），接 Type-C 扩展坞自动释放 UDC 切换为 Host 模式驱动 U 盘或 DisplayLink 外接屏；因主线传感器协处理器稳定性限制，DTB 中已将 SLPI（`remoteproc@5c00000`）设为 `status = "fail"`（故 `slpi.mbn` 为可选固件）。
+- **低功耗 60Hz 原生旋转仪表盘**：`munch-dashboard.service` 以专用非特权用户 `munch-dash`（`ProtectSystem=strict`、`NoNewPrivileges=yes`）运行，后台单线程定时缓存采样；Wayland Kiosk 通过 `wlr-randr` 切换至 **60Hz + 原生 90°/270° 合成旋转**，45 秒超时联动 `bl_power` 与 `wlopm --off` 关闭显示链路并暂停前端重绘；所有写接口与跨机短信读取强制校验 `/etc/munch-dashboard/token`（`0600`）。
+- **多运营商 5G SA + SMS-over-IMS**：`tqftpserv-v3`、`sdx55-boot`、`munch-modem-daemon` 与 `munch-modem` 拆分为独立 systemd 服务单元；自动按 SIM 卡 PLMN 匹配移动（`cmnet`）/ 联通（`3gnet`）/ 电信（`ctnet`）/ 广电（`cbnet`）APN 与运营商动态 MTU，DNS 经 `systemd-resolved` 按接口管理不覆盖 Wi-Fi DNS；基带校准与 EFS 分区全程内核级只读（`blockdev --setro`），未插卡时优雅退出（`exit 2`）不循环重启。
+- **安全基线**：镜像清理克隆态 `ssh_host_*` 与 `/etc/machine-id`（首次开机唯一生成），默认 `nftables` 仅对 `lo` 与物理 `usb0` 放行入站管理流量，支持构建期注入 `SSH_AUTHORIZED_KEY` 并禁用密码登录。
 
-- **整机独占**：不改 GPT 分区表。原 `super` 分区（4096 扇区 FAT32）作为 UEFI/GRUB 的 `/boot`，整块 `userdata`（约 224 GiB）作为原生 `ext4` 根分区 `/`，首次开机自动扩容占满。
-- **主线内核**：[`olzhas0986/linux`](https://github.com/olzhas0986/linux) 的 `munch` 分支（Linux 7.4），带 K40S 的屏幕、Adreno 650、触控、Wi-Fi/蓝牙、双扬声器、电量计和 DisplayLink 外屏驱动。
-- **12 GB 内存解锁**：上游 UEFI 只映射了 6 GiB。本项目使用的 [`David-lu-cy/edk2-msm-munch`](https://github.com/David-lu-cy/edk2-msm-munch) 在内存映射里追加了 `0x200000000–0x380000000`（6 GiB），Linux 里可见约 **11.2 GiB**（上游版本只有约 5.3 GiB）。
-- **仪表盘**：不用桌面浏览器，用 `Cage` + `Cog (WPE WebKit)` 加一个零依赖的 Python 采集进程（常驻约 11 MB），显示 CPU / 内存 / 存储 / 网速 / 温度 / 短信等，支持横屏、触控映射、45 秒自动熄屏和 60 秒像素微偏移（防烧屏）。可以通过 HTTP 推送自定义卡片。
-- **联通 5G + 短信**：交叉编译 `sdx55-boot` / `sdx55-qmi` / `rmnetctl`，配合 `tqftpserv-v3`（QRTR `4096 v3`）和 `munch-modem-daemon.py`（QRTR IMSD `770 v1`、APN `3GNET` IPv4/IPv6 双栈、实时 QMI WMS 短信、`DDS=1`）。基带的 EFS/NV 分区在系统里被强制 `blockdev --setro`。
+---
 
-## 二、现在能做到什么 / 做不到什么
+## 二、功能支持矩阵
 
-| 状态 | 功能 |
+| 状态 | 功能范围 |
 | :--- | :--- |
-| ✅ 已在真机验证 | UFS 启动、12 GB 内存、USB 网卡 + SSH、联通 5G SA 双栈上网、IMS 短信实时收取、仪表盘（横屏、触控）、`nftables` 防火墙 |
-| 🟡 需要你本机的固件 | GPU、Wi-Fi 6、蓝牙、音频。需要把从你自己手机提取的固件打包导入（见下文，固件**不会**放进仓库） |
-| ❌ 未实现 / 未验证 | 语音通话（VoLTE）、相机、指纹、NFC、电池充电策略调优、休眠省电。第一版按"不保证可用"对待 |
+| ✅ 已在真机验证 | UFS 原生启动、12 GB 内存、USB NCM + Type-C OTG 切换、5G SA IPv4/IPv6 双栈、IMS 短信实时接收、60Hz 横屏触控仪表盘、`systemd-timesyncd` NTP 对时、`nftables` 防火墙、TCP BBR + `fq` |
+| 🟡 需导入本机固件 | Adreno 650 GPU、QCA6390 Wi-Fi 6、蓝牙、双扬声器音频（从你自己的手机分区提取并通过 `scripts/pack_local_firmware.py` 打包，仓库不含任何专有固件） |
+| ❌ 未实现 / 不保证 | 语音通话（VoLTE/VoNR）、摄像头、指纹识别、NFC、深度睡眠（S2Idle）省电调优（主线已禁用 SLPI 传感器协处理器） |
 
-## 三、编译产物
+---
+
+## 三、编译产物与本地/云端构建
 
 | 产物文件 | 刷入分区 | 说明 |
 | :--- | :--- | :--- |
 | `uefi-munch-boot.img` | `boot_a` / `boot_b` | Header v3 打包的 EDK2 UEFI（12 GB 解锁版） |
-| `munch-efi-super.img.zst` | `super` | ARM64 GRUB + Linux `Image` + `sm8250-xiaomi-munch.dtb` + USB 救援 initramfs |
-| `munch-rootfs-userdata.simg.zst` | `userdata` | Debian 13 Android Sparse 全盘镜像 |
+| `munch-efi-super.img.zst` | `super` | ARM64 GRUB（支持直接编辑 `/boot/EFI/BOOT/grub.cfg`）+ Linux 7.4 `Image` + DTB + 救援 initramfs |
+| `munch-rootfs-userdata.simg.zst` | `userdata` | Debian 13 触控仪表盘版 Android Sparse 根分区镜像（Tag 发布同时产出 `munch-rootfs-userdata-headless.simg.zst`） |
+| `kernel-modules-munch.tar.zst` | `/lib/modules` | 内核模块归档（供已刷机设备升级内核时同步更新模块） |
 
-在 GitHub 的 **Actions → Build Redmi K40S (munch) Mainline Linux 7.4 → Run workflow** 触发，可选 `dashboard-a`（仪表盘）或 `headless-server`（纯服务器）。
+- **GitHub Actions 云端构建**：在 **Actions → Build Redmi K40S (munch) Mainline Linux 7.4 → Run workflow** 触发，`build-kernel` 与 `build-base-rootfs` 并行执行。
+- **本地跨架构构建前置条件**：在 `arm64` Linux 宿主机可直接运行各构建脚本；若在 `x86_64` Linux 宿主机本地运行 `scripts/build_rootfs.sh`，需预先安装 `qemu-user-static` 与 `binfmt-support` 以支持 `arm64` `debootstrap` / `chroot`。
 
-## 四、刷入步骤
+---
 
-> ⚠️ **刷入 `userdata` 会清空 Android 全部数据。** 先备份相册、2FA / Authenticator 令牌、本机签名固件。
+## 四、本机签名固件提取与打包说明
+
+刷入 `userdata` 前，请先在原手机 Android（Root shell 或 Recovery）导出本机签名固件与音频校准文件（保存在电脑本地，**严禁上传公开仓库**）：
+
+```bash
+# 1. 在原 Android 手机上打包本机签名固件与 Tutu 扬声器校准数据
+adb shell "su -c 'tar -czf /sdcard/munch-signed-firmware.tar.gz /vendor/firmware_mnt/image /vendor/firmware'"
+adb pull /sdcard/munch-signed-firmware.tar.gz .
+adb pull /vendor/etc/acdbdata/Tutu ./acdbdata/Tutu
+
+# 2. 在电脑上合成主线 /lib/firmware 覆盖包（纯 Python PIL ELF 合并，自动跳过可选的 slpi.mbn）
+python3 scripts/pack_local_firmware.py \
+  ./munch-signed-firmware.tar.gz \
+  ./munch-local-firmware-ready.tar.gz \
+  --acdb-dir ./acdbdata/Tutu
+```
+
+---
+
+## 五、刷入步骤
+
+> ⚠️ **刷入 `userdata` 会清空手机原 Android 全部数据。** 请先确认相册、2FA 令牌及上节本机固件均已备份。
 >
-> ⚠️ **绝对不要写入**：`vendor_boot`、`dtbo`、`vbmeta`、`modem_*`、`persist`、`fsg`、`fsc`、`mdm1m9kefs*`、`modemst*`、`xbl`、`abl`、`tz`、`hyp`。
+> ⚠️ **硬件红线——严禁向以下分区写入任何数据**：`vendor_boot`、`dtbo`、`vbmeta`、`modem_a/b`、`persist`、`fsg`、`fsc`、`mdm1m9kefs*`、`modemst*`、`xbl`、`abl`、`tz`、`hyp`。
 
 ```bash
 zstd -d munch-efi-super.img.zst
 zstd -d munch-rootfs-userdata.simg.zst
 
-# 先临时试启动（不写入任何分区），确认能进系统
+# 1.（可选）仅临时加载 UEFI 验证当前机器能否正常点亮 UEFI 画面（不写入分区；
+#    注意：在刷入 super 的 MUNCHEFI 引导镜像前，临时加载只会停在 UEFI 界面而无法进入 Linux，
+#    如需不改内置存储试跑完整系统，可将镜像写入 Type-C OTG U 盘引导）
 fastboot boot uefi-munch-boot.img
 
-# 确认没问题再永久刷入
+# 2. 正式全盘刷入
 fastboot flash boot_a uefi-munch-boot.img
 fastboot flash boot_b uefi-munch-boot.img
 fastboot flash super munch-efi-super.img
@@ -62,50 +90,67 @@ fastboot set_active a
 fastboot reboot
 ```
 
-## 五、首次使用
+---
 
-1. 手机接电脑会出现 USB 网卡 `172.16.42.1`，默认账号 `linux` / 密码 `linux`（**请马上 `passwd` 修改，`root` 同理**）：
-   ```bash
-   ssh linux@172.16.42.1
-   ```
-   > Windows 上如果开了全局 VPN，请用 `ssh -b <本机 172.16.42.x 地址>` 绑定网卡。
-2. 导入你自己的固件包（GPU / Wi-Fi / 蓝牙 / 音频）：
+## 六、首次登录、安全加固与常用操作
+
+1. **USB 网卡 SSH 登录与密钥加固**：
+   - 手机接电脑后枚举 `172.16.42.1`。若构建时未注入 `SSH_AUTHORIZED_KEY`，首次仅允许从物理 USB 网段以初始口令 `linux` 登录并强制立即修改密码：
+     ```bash
+     ssh linux@172.16.42.1
+     # 导入你的公钥后彻底关闭密码登录：
+     ssh-copy-id -i ~/.ssh/id_ed25519.pub linux@172.16.42.1
+     ssh linux@172.16.42.1 "printf 'PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee /etc/ssh/sshd_config.d/20-hardening.conf && sudo systemctl reload ssh"
+     ```
+2. **导入本机签名固件包**：
    ```bash
    scp munch-local-firmware-ready.tar.gz linux@172.16.42.1:/tmp/
    ssh linux@172.16.42.1 "sudo tar -xzf /tmp/munch-local-firmware-ready.tar.gz -C / && sudo depmod -a && sudo reboot"
    ```
-   用 `scripts/pack_local_firmware.py` 从你自己的手机备份生成。
-3. 联网：
+3. **连接 Wi-Fi、启用 5G 及按需放行局域网防火墙**：
    ```bash
    sudo nmcli dev wifi connect "<WiFi名称>" password "<密码>"
-   # 联通 5G + 短信（APN=3GNET，MTU=1400）
+
+   # 按需启用并开机自启 5G 数据与短信（自动识别移动/联通/电信/广电 APN）
    sudo systemctl enable --now munch-modem.service
+
+   # 默认防火墙仅放行 usb0；如需在受信家庭局域网（例如 192.168.1.0/24）访问 SSH/仪表盘：
+   sudo nft add rule inet filter input ip saddr 192.168.1.0/24 tcp dport '{ 22, 8090 }' accept
    ```
-4. 自定义仪表盘卡片：
+4. **使用 Bearer Token 推送自定义仪表盘卡片**：
    ```bash
+   TOKEN="$(ssh linux@172.16.42.1 'sudo cat /etc/munch-dashboard/token')"
    curl -X POST http://172.16.42.1:8090/api/custom \
+     -H "Authorization: Bearer $TOKEN" \
      -H "Content-Type: application/json" \
      -d '[{"label":"台式机 GPU","value":"58 °C","sub":"负载 72%"}]'
    ```
 
-## 六、仓库结构
+---
 
-| 路径 | 内容 |
-| :--- | :--- |
-| `.github/workflows/build-munch-linux.yml` | 主构建流程（原生 ARM64 runner） |
-| `scripts/build_uefi_and_efi_super.sh` | 打包 UEFI 启动镜像 + GRUB `super` 镜像（使用 `David-lu-cy/edk2-msm-munch` 的 12 GB 解锁版） |
-| `scripts/build_rootfs.sh` / `build_initramfs.sh` / `build_modem_tools.sh` | Debian 根文件系统、救援 initramfs、基带工具 |
-| `scripts/resolve_kernel_source.sh` | 获取主线内核源码 |
-| `scripts/pack_local_firmware.py` | 把你自己的固件打包成导入包 |
-| `overlay/usr/local/...` | 仪表盘、基带守护进程、`tqftpserv-v3` |
-| `tests/test_pipeline.py` | 构建脚本和工作流的自检（`python tests/test_pipeline.py`） |
+## 七、内核原子升级与救砖回退原厂 Android 指南
 
-## 七、安全与合规
+### 7.1 已刷机设备升级内核（保留 `userdata` 数据）
+每次更新 `super` 内核镜像时，**必须同步更新 `/lib/modules/<kver>`**，否则重启后 USB 网卡、Wi-Fi、GPU 与基带模块会因版本失配无法加载：
 
-- **不要把专有固件、手机备份、个人数据上传到 GitHub。** 本仓库只放构建脚本和自己编写的代码。
-- 基带 EFS/NV 分区只读挂载；不要在运行时执行 `--dms-set-operating-mode=reset` / `shutting_down`。
-- 默认密码只是为了首次登录，上线前必须修改。
+- **方式 A（推荐，利用 `initramfs` `/boot/autoinst/` 原子安装）**：
+  ```bash
+  # 将新编译的 kernel-modules-munch.tar.zst 转为 .tar.gz 放入 /boot/autoinst/，再更新 /boot 内核与 DTB（或进 Fastboot 刷入新 super）
+  zstd -dc kernel-modules-munch.tar.zst | gzip -9 > kernel-modules-munch.tar.gz
+  scp kernel-modules-munch.tar.gz linux@172.16.42.1:/tmp/
+  ssh linux@172.16.42.1 "sudo cp /tmp/kernel-modules-munch.tar.gz /boot/autoinst/ && sync"
+  # 随后重启进 Fastboot 刷入新 munch-efi-super.img，下次启动时 initramfs 会自动解压模块并执行 depmod -a
+  ```
+- **方式 B（GRUB 救援 Shell 应急修复）**：开机在 GRUB 菜单选择 `Redmi K40S USB Rescue Shell (172.16.42.1:23)`，电脑执行 `telnet 172.16.42.1` 即可挂载 `/dev/sda34` 与 `/dev/sda29` 手动修复配置或内核。
 
-## 八、致谢
+### 7.2 回退原厂 MIUI / HyperOS（救砖指南）
+由于本项目未改动 GPT 分区表，且未触碰 `xbl`、`abl`、`tz`、`modem`、`persist` 与 `mdm1m9kefs*` 校准分区，随时可无损刷回原厂系统：
+1. 下载对应地区的小米官方 **Redmi K40S / POCO F4 (`munch`) Fastboot 线刷包**（`.tgz`）并解压。
+2. 关机按住 **音量下 + 电源键** 进入 Fastboot。
+3. 执行官方线刷包内的 `flash_all.bat`（Windows）或 `flash_all.sh`（Linux/macOS，**注意选择不锁 Bootloader 的 `flash_all` 而非 `flash_all_lock`**），它会自动重刷原厂 `boot_a/b`、`super` 并格式化 `userdata`，重启即恢复完整原厂 Android。
 
-[`0xSelenicDove/edk2-msm-munch`](https://github.com/0xSelenicDove/edk2-msm-munch)（munch UEFI）、[`olzhas0986/linux`](https://github.com/olzhas0986/linux)（munch 主线内核）、`edk2-msm` / `linux-msm` / `postmarketOS` 社区。
+---
+
+## 八、许可证与致谢
+
+本项目采用 [GPL-2.0-only](LICENSE) 许可证开源。致谢 [`0xSelenicDove/edk2-msm-munch`](https://github.com/0xSelenicDove/edk2-msm-munch)、[`olzhas0986/linux`](https://github.com/olzhas0986/linux)、[`olzhas0986/munch-6.18`](https://github.com/olzhas0986/munch-6.18) 以及 `edk2-msm` / `linux-msm` / `postmarketOS` 社区。

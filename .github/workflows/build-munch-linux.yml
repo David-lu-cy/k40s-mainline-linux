@@ -6,6 +6,13 @@ on:
       - main
     tags:
       - "v*"
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "docs/**"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       ui_mode:
@@ -27,19 +34,44 @@ on:
         default: "https://github.com/olzhas0986/linux.git"
         type: string
       kernel_ref:
-        description: "主线内核分支 (默认 munch)"
+        description: "主线内核固定 Commit SHA (默认已锁定 40 位 SHA)"
         required: false
-        default: "munch"
+        default: "34ef473d9e33f7e44e675f58544547862d279390"
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+  lint-and-test:
+    name: Lint & Behavioral Self-Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Install shellcheck & ruff
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck python3-pip
+          python3 -m pip install --break-system-packages --quiet ruff
+
+      - name: Run ShellCheck, Ruff, Unit Tests & Daemon Self-Tests
+        run: |
+          shellcheck scripts/*.sh overlay/usr/local/sbin/*.sh
+          ruff check scripts/*.py overlay/usr/local/bin/*.py overlay/usr/local/sbin/*.py overlay/usr/local/sbin/tqftpserv-v3 tests/*.py
+          python3 -m unittest discover -s tests -v
+          python3 overlay/usr/local/bin/munch-dashboard.py --self-test
+          python3 overlay/usr/local/sbin/munch-modem-daemon.py --self-test
+          python3 overlay/usr/local/sbin/tqftpserv-v3 --self-test
+
+  build-kernel:
+    name: Build Linux 7.4 Kernel, OTG DTB & 12GB UEFI
+    needs: lint-and-test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
     steps:
       - name: Free runner disk space
         run: |
@@ -47,35 +79,41 @@ jobs:
           df -h
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install native ARM64 toolchain, UEFI/GRUB, and Android sparse tools
+      - name: Install ARM64 kernel & UEFI/GRUB build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev libncurses-dev \
             dwarves ccache git curl patch cpio gzip xz-utils zstd unzip python3 \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu device-tree-compiler \
-            grub-common grub-efi-arm64-bin mtools dosfstools \
-            android-sdk-libsparse-utils debootstrap debian-archive-keyring e2fsprogs
+            grub-common grub-efi-arm64-bin mtools dosfstools ca-certificates
 
-      - name: Restore ccache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.ccache
-          key: munch-74-ccache-${{ github.ref_name }}-${{ github.run_id }}
-          restore-keys: |
-            munch-74-ccache-
-
-      - name: Configure Linux 7.4 (munch_defconfig + BORE + Docker + EFI + UDL)
+      - name: Configure Linux 7.4 (munch_defconfig + BORE + BBR/fq + FTRACE + OTG/UDL)
+        id: ksha
         env:
           KERNEL_GIT_URL: ${{ inputs.kernel_git_url || 'https://github.com/olzhas0986/linux.git' }}
-          KERNEL_REF: ${{ inputs.kernel_ref || 'munch' }}
+          KERNEL_REF: ${{ inputs.kernel_ref || '34ef473d9e33f7e44e675f58544547862d279390' }}
         run: |
           chmod +x scripts/*.sh
           ./scripts/resolve_kernel_source.sh build
+          echo "sha=$(git -C build/linux rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore deterministic ccache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.ccache
+          key: munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh') }}-${{ steps.ksha.outputs.sha }}
+          restore-keys: |
+            munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh') }}-
+            munch-74-ccache-
 
       - name: Compile Kernel Image, Modules, and K40S DTB
+        env:
+          KBUILD_BUILD_TIMESTAMP: "1970-01-01 00:00:00 UTC"
+          KBUILD_BUILD_USER: "munch"
+          KBUILD_BUILD_HOST: "builder"
         run: |
           ccache -M 4G
           ccache -z
@@ -97,14 +135,7 @@ jobs:
           tar -C build/modules -I 'zstd -T0 -10' -cf build/out/kernel-modules-munch.tar.zst lib
           ccache -s
 
-      - name: Save ccache after kernel build
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.ccache
-          key: munch-74-ccache-${{ github.ref_name }}-${{ github.run_id }}
-
-      - name: Build Initramfs, EDK2 UEFI boot.img, and 4K-FAT32 GRUB super image
+      - name: Build Initramfs, 12GB EDK2 UEFI boot.img, and 4K-FAT32 GRUB super image
         run: |
           ./scripts/build_initramfs.sh build/out
           ./scripts/build_uefi_and_efi_super.sh \
@@ -113,32 +144,133 @@ jobs:
             build/out/initramfs.cpio.gz \
             build/out
           rm -rf build/linux build/out/initramfs.cpio.gz build/out/empty-ramdisk.cpio.gz
-          df -h
+          (cd build/out && sha256sum * > SHA256SUMS-kernel.txt && ls -lh)
 
-      - name: Compile SDX55M 5G modem tools & build Debian 13 userdata sparse rootfs
-        if: ${{ (github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip-rootfs]')) || (github.event_name == 'workflow_dispatch' && inputs.build_rootfs) }}
-        run: |
-          ./scripts/build_modem_tools.sh build/modem-bins
-          ./scripts/build_rootfs.sh \
-            build/modules \
-            build/modem-bins \
-            build/out \
-            "${{ inputs.ui_mode || 'dashboard-a' }}"
-
-      - name: Generate SHA256 checksums
-        run: |
-          (cd build/out && sha256sum * > SHA256SUMS.txt && ls -lh)
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload kernel & bootloader bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: k40s-munch-linux74-${{ inputs.ui_mode || 'dashboard-a' }}
+          name: k40s-munch-kernel-bundle
           path: build/out/*
           if-no-files-found: error
 
-      - name: Publish GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  build-base-rootfs:
+    name: Build Debian 13 Base Rootfs (${{ matrix.ui_mode }})
+    needs: lint-and-test
+    if: >-
+      github.event_name != 'pull_request' &&
+      ((github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip-rootfs]')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.build_rootfs))
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        ui_mode: ${{ startsWith(github.ref, 'refs/tags/v') && fromJson('["dashboard-a", "headless-server"]') || fromJson(format('["{0}"]', inputs.ui_mode || 'dashboard-a')) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install debootstrap & cross-compile toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl ca-certificates gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu debootstrap debian-archive-keyring zstd
+
+      - name: Compile pinned SDX55M modem tools & debootstrap base tree
+        run: |
+          chmod +x scripts/*.sh
+          ./scripts/build_modem_tools.sh build/modem-bins
+          ./scripts/build_rootfs.sh --stage base build/modem-bins build/base-out "${{ matrix.ui_mode }}"
+
+      - name: Upload base rootfs tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          files: build/out/*
+          name: k40s-base-rootfs-${{ matrix.ui_mode }}
+          path: build/base-out/munch-base-rootfs-${{ matrix.ui_mode }}.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+
+  assemble:
+    name: Assemble Final Sparse Images (${{ matrix.ui_mode }})
+    needs: [build-kernel, build-base-rootfs]
+    if: >-
+      !cancelled() &&
+      needs.build-kernel.result == 'success' &&
+      (needs.build-base-rootfs.result == 'success' || needs.build-base-rootfs.result == 'skipped')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        ui_mode: ${{ startsWith(github.ref, 'refs/tags/v') && fromJson('["dashboard-a", "headless-server"]') || fromJson(format('["{0}"]', inputs.ui_mode || 'dashboard-a')) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install ext4 & Android sparse image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            android-sdk-libsparse-utils e2fsprogs kmod zstd
+
+      - name: Download kernel & bootloader bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: k40s-munch-kernel-bundle
+          path: build/out
+
+      - name: Download base rootfs & assemble sparse userdata image
+        if: needs.build-base-rootfs.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: k40s-base-rootfs-${{ matrix.ui_mode }}
+          path: build/base-in
+
+      - name: Inject kernel modules, run depmod/e2fsck & generate SHA256SUMS
+        run: |
+          chmod +x scripts/*.sh
+          rm -f build/out/SHA256SUMS-kernel.txt
+          if [[ -f "build/base-in/munch-base-rootfs-${{ matrix.ui_mode }}.tar.zst" ]]; then
+            mkdir -p build/modules
+            tar -C build/modules -I zstd -xf build/out/kernel-modules-munch.tar.zst
+            ./scripts/build_rootfs.sh --stage assemble \
+              "build/base-in/munch-base-rootfs-${{ matrix.ui_mode }}.tar.zst" \
+              build/modules \
+              build/out \
+              "${{ matrix.ui_mode }}"
+          fi
+          (cd build/out && sha256sum * > SHA256SUMS.txt && ls -lh)
+
+      - name: Upload final flashable artifacts (${{ matrix.ui_mode }})
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: k40s-munch-linux74-${{ matrix.ui_mode }}
+          path: build/out/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: assemble
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all assembled artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: k40s-munch-linux74-*
+          path: release-in
+
+      - name: Deduplicate shared images & compute unified SHA256SUMS.txt
+        run: |
+          mkdir -p release-out
+          find release-in -type f ! -name 'SHA256SUMS.txt' -exec cp -f {} release-out/ \;
+          (cd release-out && sha256sum * > SHA256SUMS.txt && ls -lh)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: release-out/*
           generate_release_notes: true

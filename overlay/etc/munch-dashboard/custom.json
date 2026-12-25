@@ -1,0 +1,4 @@
+[
+  {"label": "引导与存储", "value": "UEFI + UFS 3.1", "sub": "原生裸分区直挂 · fstrim"},
+  {"label": "蜂窝网络", "value": "SDX55M 5G SA", "sub": "多运营商自动 APN · SMS-over-IMS"}
+]

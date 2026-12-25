@@ -1,0 +1,2 @@
+SUBSYSTEM=="udc", ACTION=="add", RUN+="/usr/local/sbin/munch-usb-gadget.sh"
+SUBSYSTEM=="usb_role", ACTION=="change", RUN+="/usr/local/sbin/munch-usb-gadget.sh"

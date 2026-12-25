@@ -7,9 +7,9 @@ TrustZone-signed firmware stays strictly on the user's PC and is never uploaded 
 
 from __future__ import annotations
 
+import argparse
 import io
 import struct
-import sys
 import tarfile
 from pathlib import Path
 
@@ -36,9 +36,9 @@ def squash_mdt_to_mbn(mdt_bytes: bytes, segments: dict[int, bytes]) -> bytes:
         ph_pos = e_phoff + idx * e_phentsize
         fields = struct.unpack_from(ph_fmt, mdt_bytes, ph_pos)
         if ei_class == 1:
-            p_type, p_offset, _, _, p_filesz, _, p_flags, _ = fields
+            _p_type, p_offset, _, _, p_filesz, _, p_flags, _ = fields
         else:
-            p_type, p_flags, p_offset, _, _, p_filesz, _, _ = fields
+            _p_type, p_flags, p_offset, _, _, p_filesz, _, _ = fields
         if p_filesz == 0:
             continue
 
@@ -127,7 +127,9 @@ def build_speakers_bin(speaker_acdb: bytes, global_acdb: bytes) -> bytes:
     return hdr + topos_bin + rx_p + tx_p
 
 
-def build_firmware_overlay(backup_tar: Path, out_tar: Path) -> dict[str, int]:
+def build_firmware_overlay(
+    backup_tar: Path, out_tar: Path, acdb_override: Path | None = None
+) -> dict[str, int]:
     files_by_rel: dict[str, bytes] = {}
     with tarfile.open(backup_tar, "r:gz") as tf:
         for m in tf.getmembers():
@@ -189,7 +191,7 @@ def build_firmware_overlay(backup_tar: Path, out_tar: Path) -> dict[str, int]:
             out_entries[f"lib/firmware/ath11k/QCA6390/hw2.0/{bn}"] = v
 
     # 6. Synthesize speakers.bin from Tutu ACDB if available locally
-    acdb_dir = backup_tar.parent.parent / "acdbdata" / "Tutu"
+    acdb_dir = acdb_override if acdb_override is not None else (backup_tar.parent.parent / "acdbdata" / "Tutu")
     spk_cal = acdb_dir / "Tutu_Speaker_cal.acdb"
     glb_cal = acdb_dir / "Tutu_Global_cal.acdb"
     if spk_cal.is_file() and glb_cal.is_file():
@@ -206,28 +208,56 @@ def build_firmware_overlay(backup_tar: Path, out_tar: Path) -> dict[str, int]:
     return {k: len(v) for k, v in out_entries.items()}
 
 
-def main() -> int:
-    src = Path(
-        sys.argv[1]
-        if len(sys.argv) > 1
-        else r"C:\Users\1ucy\.gemini\antigravity\scratch\k40s-device-backup\firmware\munch-signed-firmware.tar.gz"
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Synthesize mainline /lib/firmware overlay tar.gz from a local K40S firmware backup archive."
     )
-    dst = Path(
-        sys.argv[2]
-        if len(sys.argv) > 2
-        else r"C:\Users\1ucy\.gemini\antigravity\scratch\k40s-device-backup\munch-local-firmware-ready.tar.gz"
+    ap.add_argument(
+        "input_tar",
+        type=Path,
+        help="Path to local K40S signed firmware backup (.tar.gz containing firmware_mnt/image and vendor/firmware)",
     )
-    summary = build_firmware_overlay(src, dst)
+    ap.add_argument(
+        "output_tar",
+        nargs="?",
+        type=Path,
+        default=Path("munch-local-firmware-ready.tar.gz"),
+        help="Destination firmware overlay tar.gz (default: ./munch-local-firmware-ready.tar.gz)",
+    )
+    ap.add_argument(
+        "--acdb-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing Tutu_Speaker_cal.acdb and Tutu_Global_cal.acdb",
+    )
+    args = ap.parse_args(argv)
+
+    src: Path = args.input_tar
+    dst: Path = args.output_tar
+    if not src.is_file() or not tarfile.is_tarfile(src):
+        ap.error(f"Input archive does not exist or is not a valid tar archive: {src}")
+
+    summary = build_firmware_overlay(src, dst, acdb_override=args.acdb_dir)
+    if not summary:
+        raise RuntimeError(f"No matching Redmi K40S (munch) firmware files found inside {src}")
+
     print(f"Packed {len(summary)} firmware files into {dst} ({dst.stat().st_size:,} bytes)")
     for req in (
         "lib/firmware/qcom/sm8250/xiaomi/munch/adsp.mbn",
-        "lib/firmware/qcom/sm8250/xiaomi/munch/slpi.mbn",
         "lib/firmware/qcom/sm8250/xiaomi/munch/venus.mbn",
         "lib/firmware/qcom/sm8250/xiaomi/munch/a650_zap.mdt",
         "lib/firmware/qcom/sm8250/xiaomi/munch/tfa98xx.cnt",
     ):
-        assert req in summary, f"Missing expected firmware output: {req}"
+        if req not in summary:
+            raise RuntimeError(f"Missing required firmware output in archive: {req}")
         print(f"  OK {req} ({summary[req]:,} B)")
+
+    # SLPI remoteproc is disabled in mainline DTB (status = "fail"), so slpi.mbn is optional
+    slpi_key = "lib/firmware/qcom/sm8250/xiaomi/munch/slpi.mbn"
+    if slpi_key in summary:
+        print(f"  OK {slpi_key} ({summary[slpi_key]:,} B, optional - SLPI disabled in DTB)")
+    else:
+        print(f"  SKIP {slpi_key} (optional - SLPI disabled in DTB)")
     return 0
 
 

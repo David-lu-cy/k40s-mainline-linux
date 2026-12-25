@@ -1,0 +1,21 @@
+[Unit]
+Description=Redmi K40S Snapdragon X55 (SDX55M) 5G/4G Bearer & SIM Controller (Read-Only EFS)
+After=network.target NetworkManager.service munch-tqftpserv-v3.service munch-sdx55-boot.service munch-modem-daemon.service
+Requires=munch-tqftpserv-v3.service munch-sdx55-boot.service munch-modem-daemon.service
+Wants=munch-modem-poweroff.service
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/munch-modem-ctl.sh setup-sim-and-net
+ExecStart=/usr/local/sbin/munch-modem-ctl.sh bearer-loop
+TimeoutStartSec=150
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target
+Alias=munch-modem-bearer.service

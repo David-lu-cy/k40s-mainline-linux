@@ -4,27 +4,32 @@
 Handles three responsibilities in one zero-dependency Python 3 + libqrtr.so.1 loop:
 1. QRTR IMSD Server (service 770 v1) implementing the 81voltd protocol so the modem's
    resident VoLTE/VoNR/SMSoIP stack can open dedicated IMS WDS bearers (mux 10/11).
-2. Persistent China Unicom IPv6 WDS session (mux 9, rmnet_data1) over native AF_QIPCRTR.
+2. Persistent IPv6 WDS session (sharing mux 8 / rmnet_data0 dual-stack PDN) over AF_QIPCRTR.
 3. Real-time QMI WMS SMS receiver (service 5): configures store-and-notify routes,
    registers MT event indications, sends RP-SMMA (memory available), ACKs transfer-route
-   MT-SMS, polls UIM/NV GW storage every 15s, decodes UCS-2/UTF-8/GSM-7 + concatenated
-   PDUs, and writes newest-first JSON to /var/lib/munch-modem/inbox.json.
+   MT-SMS, skips already-read UIM/NV slots via in-memory cache with a 300s fallback poll,
+   decodes UCS-2/UTF-8/GSM-7 + concatenated PDUs, and writes newest-first JSON to
+   /var/lib/munch-modem/inbox.json without spamming UFS storage or leaking SMS cleartext to logs.
 """
 from __future__ import annotations
 
 import argparse
 import ctypes
-import email.utils
 import json
 import os
 import select
 import socket
 import struct
 import subprocess
-import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
+
+try:
+    import grp
+except ImportError:  # pragma: no cover - Windows local self-test support
+    grp = None  # type: ignore[assignment]
 
 AF_QIPCRTR = 42
 SOCKADDR_QRTR_FMT = "<H2xII"
@@ -48,16 +53,70 @@ IMSD_START_CONNECTION = 0x0020
 IMSD_STOP_CONNECTION = 0x0021
 IMSD_CONNECTION_CHANGED_IND = 0x0020
 
+MODEM_CONF_PATH = Path("/etc/munch-modem.conf")
+RESOLVED_ENV_PATH = Path("/run/munch-modem/resolved.env")
+STATUS_JSON_PATH = Path("/run/munch-modem/status.json")
 INBOX_PATH = Path("/var/lib/munch-modem/inbox.json")
 STATE_PATH = Path("/var/lib/munch-modem/sms_state.json")
 RAW_PDU_LOG = Path("/var/lib/munch-modem/raw_pdus.log")
 PARENT_IF = "mhi_hwip0"
 EP_TYPE_PCIE = 3
 EP_IFACE = 4
+WMS_POLL_INTERVAL_SEC = 300.0
+STATUS_UPDATE_INTERVAL_SEC = 12.0
+
+CARRIER_BY_MNC_460: dict[int, tuple[str, str]] = {
+    0: ("中国移动", "cmnet"),
+    2: ("中国移动", "cmnet"),
+    4: ("中国移动", "cmnet"),
+    7: ("中国移动", "cmnet"),
+    8: ("中国移动", "cmnet"),
+    1: ("中国联通", "3gnet"),
+    6: ("中国联通", "3gnet"),
+    9: ("中国联通", "3gnet"),
+    3: ("中国电信", "ctnet"),
+    5: ("中国电信", "ctnet"),
+    11: ("中国电信", "ctnet"),
+    15: ("中国广电", "cbnet"),
+}
+RAT_NAMES: dict[int, str] = {
+    4: "GSM",
+    5: "WCDMA",
+    8: "LTE",
+    12: "5G NR",
+}
 
 
 def log(msg: str) -> None:
     print(f"munch-modem-daemon: {msg}", flush=True)
+
+
+def parse_kv_config(path: Path) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    if not path.is_file():
+        return cfg
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return cfg
+
+
+def carrier_and_default_apn(mcc: int, mnc: int) -> tuple[str, str]:
+    if mcc == 460 and mnc in CARRIER_BY_MNC_460:
+        return CARRIER_BY_MNC_460[mnc]
+    if mcc > 0:
+        return f"{mcc}-{mnc:02d}", "3gnet"
+    return "未知运营商", "3gnet"
+
+
+def clamp_mtu(mtu_val: int, fallback: int = 1400) -> int:
+    return mtu_val if 1280 <= mtu_val <= 1500 else fallback
 
 
 def pack_tlv(tlv_type: int, value: bytes) -> bytes:
@@ -69,12 +128,12 @@ def parse_tlvs(payload: bytes) -> dict[int, bytes]:
     off = 0
     n = len(payload)
     while off + 3 <= n:
-        t, l = struct.unpack_from("<BH", payload, off)
+        t, ln = struct.unpack_from("<BH", payload, off)
         off += 3
-        if off + l > n:
+        if off + ln > n:
             break
-        out[t] = payload[off : off + l]
-        off += l
+        out[t] = payload[off : off + ln]
+        off += ln
     return out
 
 
@@ -246,7 +305,7 @@ def decode_sms_pdu(pdu: bytes, has_smsc: bool = True) -> dict | None:
                 ied = hdr[hp + 2 : hp + 2 + ielen]
                 hp += 2 + ielen
                 if iei == 0x00 and len(ied) == 3:
-                    concat = (ied[0], ied[1], ied[2])  # ref, total, seq
+                    concat = (ied[0], ied[1], ied[2])
                 elif iei == 0x08 and len(ied) == 4:
                     concat = ((ied[0] << 8) | ied[1], ied[2], ied[3])
 
@@ -420,6 +479,12 @@ def ensure_rmnet(ifname: str, mux_id: int, mtu: int = 1400) -> None:
                 ra.write_text("0\n")
             except OSError:
                 pass
+    else:
+        for rq in Path(f"/sys/class/net/{ifname}/queues").glob("rx-*/rps_cpus"):
+            try:
+                rq.write_text("0f\n")
+            except OSError:
+                pass
     run_cmd(["ip", "link", "set", ifname, "mtu", str(mtu), "up"])
 
 
@@ -439,7 +504,6 @@ def open_wds_bearer(
     if fd < 0:
         return None
     try:
-        # Bind mux data port on PCIe endpoint 4
         t_bind = pack_tlv(0x10, struct.pack("<II", EP_TYPE_PCIE, EP_IFACE)) + pack_tlv(0x11, struct.pack("<B", mux_id))
         res = rt.qmi_req(fd, wds_target, 0x00A2, t_bind, timeout=4.0)
         if not res or res[0] != 0:
@@ -447,7 +511,6 @@ def open_wds_bearer(
             os.close(fd)
             return None
 
-        # Set client IP family preference
         rt.qmi_req(fd, wds_target, 0x004D, pack_tlv(0x01, struct.pack("<B", ip_family)), timeout=3.0)
 
         def _start(use_profile: bool):
@@ -479,8 +542,8 @@ def open_wds_bearer(
             return None
 
         st = sres[2]
-        eff_mtu = struct.unpack_from("<I", st[0x29], 0)[0] if len(st.get(0x29, b"")) >= 4 else mtu
-        eff_mtu = eff_mtu or mtu
+        raw_mtu = struct.unpack_from("<I", st[0x29], 0)[0] if len(st.get(0x29, b"")) >= 4 else mtu
+        eff_mtu = clamp_mtu(raw_mtu, fallback=mtu)
         addr = None
         if ip_family == 4 and len(st.get(0x1E, b"")) >= 4:
             addr = parse_ipv4_le(st[0x1E])
@@ -544,13 +607,54 @@ def close_wds_bearer(rt: QrtrRuntime, bearer: dict | None) -> None:
     bearer["fd"] = -1
 
 
+def parse_nas_serving_tlvs(tlvs: dict[int, bytes]) -> dict:
+    v1 = tlvs.get(0x01, b"")
+    reg = len(v1) >= 1 and v1[0] == 1
+    rats: list[int] = []
+    if len(v1) >= 5:
+        n_rat = v1[4]
+        rats = [v1[5 + i] for i in range(n_rat) if 5 + i < len(v1)]
+    is_nr = 12 in rats
+    rat_str = "5G NR" if is_nr else (RAT_NAMES.get(rats[0], "4G/5G") if rats else "待网")
+
+    mcc = mnc = 0
+    v_plmn = tlvs.get(0x12, b"")
+    if len(v_plmn) >= 4:
+        mcc, mnc = struct.unpack_from("<HH", v_plmn, 0)
+    elif len(v1) >= 5 + (v1[4] if len(v1) >= 5 else 0) + 5:
+        off = 5 + v1[4] + 1
+        mcc, mnc = struct.unpack_from("<HH", v1, off)
+
+    carrier, def_apn = carrier_and_default_apn(mcc, mnc)
+    plmn_str = f"{mcc}-{mnc:02d}" if mcc > 0 else ""
+    if reg:
+        summary = f"{rat_str} · {plmn_str} {carrier}".strip()
+    else:
+        summary = "搜网中..."
+    return {
+        "registered": reg,
+        "is_5gnr": is_nr,
+        "rat": rat_str,
+        "mcc": mcc,
+        "mnc": mnc,
+        "plmn": plmn_str,
+        "carrier": carrier,
+        "default_apn": def_apn,
+        "summary": summary,
+    }
+
+
 class ModemDaemon:
-    def __init__(self, apn: str, mtu: int) -> None:
-        self.apn = apn
-        self.mtu = mtu
+    def __init__(self, apn: str, mtu: int, mux_id: int = 8, debug_pdu: bool = False, webhook_url: str = "") -> None:
+        self.configured_apn = apn
+        self.mtu = clamp_mtu(mtu, fallback=1400)
+        self.mux_id = mux_id
+        self.debug_pdu = debug_pdu
+        self.webhook_url = webhook_url.strip()
         self.rt = QrtrRuntime()
         self.imsd_fd = -1
         self.wms_fd = -1
+        self.nas_fd = -1
         self.wms_target: tuple[int, int] | None = None
         self.wds_target: tuple[int, int] | None = None
         self.nas_target: tuple[int, int] | None = None
@@ -559,20 +663,47 @@ class ModemDaemon:
         self.v6_bearer: dict | None = None
         self.ind_txn = 1
         self.smma_retriggered = False
-        self.clock_synced = time.gmtime().tm_year >= 2026
         self.seen_keys: set[str] = set()
+        self.seen_slots: set[tuple[int, int]] = set()
         self.inbox: list[dict] = []
         self.concat_buf: dict[tuple[str, int, int], dict[int, str]] = {}
         self.last_poll = 0.0
+        self.last_status_ts = 0.0
         self.last_v6_try = 0.0
         self.v6_backoff = 15.0
         self.last_wms_try = 0.0
-        self.last_clock_try = 0.0
+        self._dash_gid = self._lookup_dash_gid()
         self._load_inbox()
+
+    @staticmethod
+    def _lookup_dash_gid() -> int | None:
+        if grp is None:
+            return None
+        try:
+            return grp.getgrnam("munch-dash").gr_gid
+        except KeyError:
+            return None
+
+    def _apply_inbox_perms(self, path: Path) -> None:
+        try:
+            if self._dash_gid is not None:
+                os.chown(path, 0, self._dash_gid)
+                os.chmod(path, 0o640)
+            else:
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
 
     def _load_inbox(self) -> None:
         INBOX_PATH.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self._dash_gid is not None:
+                os.chown(INBOX_PATH.parent, 0, self._dash_gid)
+                os.chmod(INBOX_PATH.parent, 0o750)
+        except OSError:
+            pass
         if INBOX_PATH.is_file():
+            self._apply_inbox_perms(INBOX_PATH)
             try:
                 data = json.loads(INBOX_PATH.read_text(encoding="utf-8"))
                 if isinstance(data, list):
@@ -580,6 +711,7 @@ class ModemDaemon:
             except Exception:
                 pass
         if STATE_PATH.is_file():
+            self._apply_inbox_perms(STATE_PATH)
             try:
                 keys = json.loads(STATE_PATH.read_text(encoding="utf-8"))
                 if isinstance(keys, list):
@@ -591,10 +723,29 @@ class ModemDaemon:
         INBOX_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = INBOX_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.inbox[:30], ensure_ascii=False, indent=2), encoding="utf-8")
+        self._apply_inbox_perms(tmp)
         os.replace(tmp, INBOX_PATH)
+
         stmp = STATE_PATH.with_suffix(".tmp")
         stmp.write_text(json.dumps(sorted(self.seen_keys)[-200:]), encoding="utf-8")
+        self._apply_inbox_perms(stmp)
         os.replace(stmp, STATE_PATH)
+
+    def _notify_webhook_async(self, entry: dict) -> None:
+        if not self.webhook_url.startswith(("https://", "http://")):
+            return
+        url = self.webhook_url
+        payload = json.dumps(entry, ensure_ascii=False).encode("utf-8")
+
+        def _post() -> None:
+            try:
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5.0):
+                    pass
+            except Exception as e:
+                log(f"SMS webhook delivery error: {type(e).__name__}")
+
+        threading.Thread(target=_post, daemon=True).start()
 
     def _record_sms(self, msg: dict, dedup_key: str) -> bool:
         if dedup_key in self.seen_keys:
@@ -616,11 +767,12 @@ class ModemDaemon:
         hhmm = msg["time"][11:16] if len(msg.get("time", "")) >= 16 else ""
         display_text = f"[{hhmm}] {text}" if hhmm else text
         entry = {"from": msg["from"], "text": display_text, "time": msg["time"]}
-        # Newest-first because munch-dashboard.py reads json.loads(...)[:5]
         self.inbox.insert(0, entry)
         self.inbox = self.inbox[:30]
         self._save_inbox()
-        log(f"SMS saved from {msg['from']}: {display_text[:80]}")
+        # Never print sender phone number or SMS cleartext (OTP codes) into journald
+        log(f"SMS saved to inbox (chars={len(text)}, time={msg.get('time', '')})")
+        self._notify_webhook_async(entry)
         return True
 
     def _next_ind_txn(self) -> int:
@@ -669,13 +821,11 @@ class ModemDaemon:
         if qtype != QMI_REQ:
             return
 
-        log(f"IMSD req from {node}:{port} msg=0x{msg_id:04x} txn={txn} tlvs={ {k: v.hex() for k, v in tlvs.items()} }")
-
         if msg_id == IMSD_START_CONNECTION:
             self.imsd_clients.add((node, port))
             req = parse_imsd_start_req(tlvs)
             if not req:
-                log(f"IMSD START decode failed for TLV 0x01={tlvs.get(0x01, b'').hex()}")
+                log("IMSD START decode failed")
                 err_resp = qmi_pack(QMI_RESP, txn, msg_id, pack_tlv(0x02, struct.pack("<HH", 1, 1)))
                 self.rt.sendto(self.imsd_fd, node, port, err_resp)
                 return
@@ -814,10 +964,12 @@ class ModemDaemon:
         self.last_poll = 0.0
 
     def _log_raw_pdu(self, source: str, pdu: bytes) -> None:
+        if not self.debug_pdu:
+            return
         try:
             RAW_PDU_LOG.parent.mkdir(parents=True, exist_ok=True)
             with RAW_PDU_LOG.open("a", encoding="utf-8") as f:
-                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {source} {pdu.hex()}\n")
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {source} len={len(pdu)} {pdu.hex()}\n")
         except OSError:
             pass
 
@@ -841,8 +993,9 @@ class ModemDaemon:
         self._log_raw_pdu(f"store={store}:idx={idx}", pdu)
         decoded = decode_sms_pdu(pdu, has_smsc=True) or decode_sms_pdu(pdu, has_smsc=False)
         if not decoded:
-            log(f"SMS decode failed store={store} idx={idx} pdu={pdu.hex()}")
+            log(f"SMS decode failed store={store} idx={idx} len={len(pdu)}")
             return None
+        self.seen_slots.add((store, idx))
         dedup_key = f"{decoded['from']}|{decoded['time']}|{decoded['text'][:64]}"
         self._record_sms(decoded, dedup_key)
         return decoded
@@ -851,7 +1004,7 @@ class ModemDaemon:
         rec = self.rt.recvfrom(self.wms_fd, 8192)
         if not rec:
             return
-        data, node, port = rec
+        data, _node, port = rec
         if port == QRTR_PORT_CTRL:
             return
         parsed = qmi_unpack(data)
@@ -864,12 +1017,13 @@ class ModemDaemon:
             if 0x10 in tlvs and len(tlvs[0x10]) >= 5:
                 store, idx = struct.unpack_from("<BI", tlvs[0x10], 0)
                 log(f"WMS IND stored MT-SMS: store={store} idx={idx}")
+                self.seen_slots.discard((store, idx))
                 self._read_and_save_slot(store, idx)
             if 0x11 in tlvs and len(tlvs[0x11]) >= 8:
                 ack_ind, txn_id, _fmt, dlen = struct.unpack_from("<BIBH", tlvs[0x11], 0)
                 pdu = tlvs[0x11][8 : 8 + dlen]
                 self._log_raw_pdu(f"rt:txn={txn_id}", pdu)
-                log(f"WMS IND transfer-route MT-SMS: ack_ind={ack_ind} txn={txn_id} len={dlen} pdu={pdu.hex()}")
+                log(f"WMS IND transfer-route MT-SMS: ack_ind={ack_ind} txn={txn_id} len={dlen}")
                 if ack_ind == 0 and self.wms_target:
                     ack_tlvs = pack_tlv(0x01, struct.pack("<IBB", txn_id, 0x01, 0x01))
                     if 0x16 in tlvs:
@@ -879,9 +1033,7 @@ class ModemDaemon:
                 if decoded:
                     self._record_sms(decoded, f"rt|{decoded['from']}|{decoded['time']}|{decoded['text'][:64]}")
                 else:
-                    log(f"WMS transfer-route SMS decode failed txn={txn_id} pdu={pdu.hex()}")
-        elif msg_id in (0x0049, 0x004B, 0x005D):
-            log(f"WMS IND 0x{msg_id:04x}: { {k: v.hex() for k, v in tlvs.items()} }")
+                    log(f"WMS transfer-route SMS decode failed txn={txn_id} len={len(pdu)}")
 
     def _poll_wms(self) -> None:
         if self.wms_fd < 0 or not self.wms_target:
@@ -900,80 +1052,125 @@ class ModemDaemon:
             if len(v) < 4:
                 continue
             count = struct.unpack_from("<I", v, 0)[0]
-            items: list[tuple[int, int]] = []
+            present_indices: list[int] = []
             for i in range(count):
                 off = 4 + i * 5
                 if off + 5 > len(v):
                     break
-                idx, tag = struct.unpack_from("<IB", v, off)
-                items.append((idx, tag))
-            non_partial: list[int] = []
-            for idx, _tag in items:
+                idx, _tag = struct.unpack_from("<IB", v, off)
+                present_indices.append(idx)
+
+            # Prune vanished slots from seen_slots so reused indices are always read
+            live_set = set(present_indices)
+            self.seen_slots = {s for s in self.seen_slots if s[0] != store or s[1] in live_set}
+
+            completed_nv: list[int] = []
+            for idx in present_indices:
+                if (store, idx) in self.seen_slots:
+                    if store == 1:
+                        completed_nv.append(idx)
+                    continue
                 dec = self._read_and_save_slot(store, idx)
-                if dec and not dec.get("concat"):
-                    non_partial.append(idx)
+                if store == 1 and dec and not dec.get("concat"):
+                    completed_nv.append(idx)
+
             # Keep NV RAM buffer (11 slots max) from filling up
-            if store == 1 and len(non_partial) > 4:
-                for old_idx in non_partial[:-4]:
+            if store == 1 and len(completed_nv) > 4:
+                for old_idx in completed_nv[:-4]:
                     del_req = (
                         pack_tlv(0x01, b"\x01")
                         + pack_tlv(0x10, struct.pack("<I", old_idx))
                         + pack_tlv(0x12, b"\x01")
                     )
                     self.rt.qmi_req(self.wms_fd, self.wms_target, 0x0024, del_req, timeout=2.0)
+                    self.seen_slots.discard((1, old_idx))
 
-    def _nas_serving(self) -> tuple[bool, bool]:
-        """Return (is_registered, is_5gnr)."""
+    def _query_nas_status(self) -> dict:
         if not self.nas_target:
             self.nas_target = self.rt.lookup(SVC_NAS, timeout=1.5)
         if not self.nas_target:
-            return False, False
-        fd = self.rt.open_sock()
-        if fd < 0:
-            return False, False
-        try:
-            res = self.rt.qmi_req(fd, self.nas_target, 0x0024, timeout=2.0)
-            if not res or res[0] != 0:
-                return False, False
-            v = res[2].get(0x01, b"")
-            if len(v) < 5:
-                return False, False
-            reg = v[0] == 1
-            n_rat = v[4]
-            rats = [v[5 + i] for i in range(n_rat) if 5 + i < len(v)]
-            return reg, (12 in rats)
-        finally:
-            os.close(fd)
+            return {"registered": False, "is_5gnr": False, "default_apn": "3gnet", "summary": "基带初始化中"}
+        if self.nas_fd < 0:
+            self.nas_fd = self.rt.open_sock()
+        if self.nas_fd < 0:
+            return {"registered": False, "is_5gnr": False, "default_apn": "3gnet", "summary": "QRTR 未就绪"}
+        res = self.rt.qmi_req(self.nas_fd, self.nas_target, 0x0024, timeout=2.0)
+        if not res or res[0] != 0:
+            try:
+                os.close(self.nas_fd)
+            except OSError:
+                pass
+            self.nas_fd = -1
+            self.nas_target = None
+            return {"registered": False, "is_5gnr": False, "default_apn": "3gnet", "summary": "搜网中..."}
+        return parse_nas_serving_tlvs(res[2])
 
-    def _ensure_ipv6(self) -> None:
-        if self.v6_bearer is not None:
-            return
+    def _effective_apn(self, nas_info: dict) -> str:
+        if self.configured_apn and self.configured_apn.lower() != "auto":
+            return self.configured_apn
+        env_cfg = parse_kv_config(RESOLVED_ENV_PATH)
+        if env_cfg.get("RESOLVED_APN"):
+            return env_cfg["RESOLVED_APN"]
+        return str(nas_info.get("default_apn") or "3gnet")
+
+    def _publish_status_json(self, nas_info: dict) -> None:
+        try:
+            STATUS_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+            apn = self._effective_apn(nas_info)
+            v6_addr = self.v6_bearer.get("addr", "") if self.v6_bearer else ""
+            doc = {
+                "registered": bool(nas_info.get("registered")),
+                "rat": nas_info.get("rat", ""),
+                "plmn": nas_info.get("plmn", ""),
+                "carrier": nas_info.get("carrier", ""),
+                "apn": apn,
+                "ipv6": v6_addr,
+                "summary": nas_info.get("summary", "待机"),
+                "updated_at": int(time.time()),
+            }
+            tmp = STATUS_JSON_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, STATUS_JSON_PATH)
+        except OSError:
+            pass
+
+    def _tick_network_and_ipv6(self) -> None:
         now = time.monotonic()
-        if now - self.last_v6_try < self.v6_backoff:
+        need_status = (now - self.last_status_ts) >= STATUS_UPDATE_INTERVAL_SEC
+        need_v6 = self.v6_bearer is None and (now - self.last_v6_try) >= self.v6_backoff
+        if not need_status and not need_v6:
             return
-        self.last_v6_try = now
-        reg, is_nr = self._nas_serving()
-        if is_nr and not self.smma_retriggered:
+
+        nas_info = self._query_nas_status()
+        self.last_status_ts = now
+        self._publish_status_json(nas_info)
+
+        if nas_info.get("is_5gnr") and not self.smma_retriggered:
             self.smma_retriggered = True
             self._send_smma(reason="5G NR registered")
-        if not reg:
+
+        if not need_v6 or not nas_info.get("registered"):
             return
+        self.last_v6_try = now
         if not self.wds_target:
             self.wds_target = self.rt.lookup(SVC_WDS, timeout=2.0)
         if not self.wds_target:
             return
-        # Share mux 8 / rmnet_data0 with IPv4 so China Unicom 3GNET uses one IPV4V6 dual-stack PDN
+        apn = self._effective_apn(nas_info)
         self.v6_bearer = open_wds_bearer(
             self.rt,
             self.wds_target,
-            self.apn,
+            apn,
             6,
-            8,
+            self.mux_id,
             "rmnet_data0",
             set_default_route=True,
             mtu=self.mtu,
         )
         self.v6_backoff = 15.0 if self.v6_bearer else min(120.0, self.v6_backoff * 2)
+        if self.v6_bearer:
+            self._publish_status_json(nas_info)
 
     def _handle_wds_ind(self, bearer: dict, is_v6: bool, local_id: int = -1) -> None:
         rec = self.rt.recvfrom(bearer["fd"], 4096)
@@ -1008,44 +1205,16 @@ class ModemDaemon:
                     )
                     self._broadcast_imsd_ind(IMSD_CONNECTION_CHANGED_IND, ind_tlvs)
 
-    def _maybe_sync_clock(self) -> None:
-        if self.clock_synced:
-            return
-        if time.gmtime().tm_year >= 2026:
-            self.clock_synced = True
-            return
-        now = time.monotonic()
-        if now - self.last_clock_try < 30.0:
-            return
-        self.last_clock_try = now
-        for url in ("http://www.baidu.com", "http://connectivitycheck.gstatic.com/generate_204"):
-            try:
-                req = urllib.request.Request(url, method="HEAD")
-                with urllib.request.urlopen(req, timeout=3.0) as resp:
-                    date_hdr = resp.headers.get("Date")
-                    if date_hdr:
-                        dt = email.utils.parsedate_to_datetime(date_hdr)
-                        if dt.year >= 2026:
-                            stamp = dt.strftime("%Y-%m-%d %H:%M:%S")
-                            rc, _ = run_cmd(["date", "-u", "-s", stamp], timeout=2.0)
-                            if rc == 0:
-                                self.clock_synced = True
-                                log(f"synced system UTC clock to {stamp} from {url}")
-                                return
-            except Exception:
-                continue
-
     def run(self) -> int:
         if not self.start_imsd():
             return 1
         while True:
             self._ensure_wms()
-            self._ensure_ipv6()
+            self._tick_network_and_ipv6()
             now = time.monotonic()
-            if now - self.last_poll >= 15.0:
+            if self.wms_fd >= 0 and (self.last_poll == 0.0 or (now - self.last_poll) >= WMS_POLL_INTERVAL_SEC):
                 self.last_poll = now
                 self._poll_wms()
-                self._maybe_sync_clock()
 
             watch: dict[int, tuple[str, int]] = {self.imsd_fd: ("imsd", -1)}
             if self.wms_fd >= 0:
@@ -1074,11 +1243,9 @@ class ModemDaemon:
 
 
 def _self_test() -> None:
-    # 1. SOCKADDR_QRTR layout
     sq = struct.pack(SOCKADDR_QRTR_FMT, AF_QIPCRTR, 3, 59)
     assert len(sq) == 12 and sq.hex() == "2a000000030000003b000000"
 
-    # 2. IMSD start request parsing (1-byte and 2-byte string length prefixes)
     t1_1b = pack_tlv(0x01, b"\x03IMS" + struct.pack("<IIIHH", 0, 1, 1, 4, 0)) + pack_tlv(0x10, struct.pack("<I", 7)) + pack_tlv(0x13, struct.pack("<I", 1))
     r1 = parse_imsd_start_req(parse_tlvs(t1_1b))
     assert r1 == {"apn": "IMS", "str_width": 1, "unk": 0, "profiles_select": 1, "ip_family": 1, "profile_3gpp": 4, "profile_3gpp2": 0, "orig_conn_id": 7, "subscription": 1}
@@ -1092,41 +1259,51 @@ def _self_test() -> None:
     assert struct.unpack_from("<HH", ind_t[0x02], 0) == (0, 0)
     assert ind_t[0x11].startswith(struct.pack("<IB", 1, 12) + b"2408:8409::1")
 
-    # 3. IPv4 LE parser
     assert parse_ipv4_le(bytes([111, 6, 137, 10])) == "10.137.6.111"
     assert prefix_len_from_le_mask(bytes([0xE0, 0xFF, 0xFF, 0xFF])) == 27
 
-    # 4. UCS-2 SMS-DELIVER PDU (sender 10010, text "测试")
-    # SMSC len=0, first=0x04, oa_digits=5, oa_type=0xA1, oa=0110F0, pid=0, dcs=0x08, scts=26122418050032 (swapped), udl=4, ud="测试"
     scts = bytes([0x62, 0x21, 0x42, 0x81, 0x50, 0x00, 0x23])
     ud_ucs2 = "测试".encode("utf-16-be")
     pdu_ucs2 = bytes([0x00, 0x04, 0x05, 0xA1, 0x01, 0x10, 0xF0, 0x00, 0x08]) + scts + bytes([len(ud_ucs2)]) + ud_ucs2
     d_ucs2 = decode_sms_pdu(pdu_ucs2)
     assert d_ucs2 and d_ucs2["from"] == "10010" and d_ucs2["text"] == "测试" and d_ucs2["time"] == "2026-12-24 18:05:00"
 
-    # 5. GSM-7 SMS-DELIVER PDU ("hello")
     ud_gsm7 = bytes([0xE8, 0x32, 0x9B, 0xFD, 0x06])
     pdu_gsm7 = bytes([0x00, 0x04, 0x04, 0xA1, 0x21, 0x43, 0x00, 0x00]) + scts + bytes([5]) + ud_gsm7
     d_gsm7 = decode_sms_pdu(pdu_gsm7)
     assert d_gsm7 and d_gsm7["from"] == "1234" and d_gsm7["text"] == "hello"
 
-    # 6. Transfer-route MT-SMS PDU (NO leading SMSC length byte)
     d_rt = decode_sms_pdu(pdu_ucs2[1:], has_smsc=False)
     assert d_rt and d_rt["from"] == "10010" and d_rt["text"] == "测试"
+
+    # Multi-carrier PLMN & NAS TLV parsing + dynamic MTU bounds
+    assert carrier_and_default_apn(460, 0) == ("中国移动", "cmnet")
+    assert carrier_and_default_apn(460, 1) == ("中国联通", "3gnet")
+    assert carrier_and_default_apn(460, 11) == ("中国电信", "ctnet")
+    assert carrier_and_default_apn(460, 15) == ("中国广电", "cbnet")
+    assert clamp_mtu(1450, 1400) == 1450 and clamp_mtu(0, 1400) == 1400 and clamp_mtu(9000, 1400) == 1400
+    assert WMS_POLL_INTERVAL_SEC >= 300.0
+    nas_t = parse_tlvs(pack_tlv(0x01, bytes([1, 1, 1, 2, 1, 12])) + pack_tlv(0x12, struct.pack("<HH", 460, 1) + b"\x04CU"))
+    nas_res = parse_nas_serving_tlvs(nas_t)
+    assert nas_res["registered"] and nas_res["is_5gnr"] and nas_res["carrier"] == "中国联通" and nas_res["default_apn"] == "3gnet"
 
     print("munch-modem-daemon self-test: PASS")
 
 
 def main() -> int:
+    cfg = parse_kv_config(MODEM_CONF_PATH)
     ap = argparse.ArgumentParser(description="K40S SDX55M IMSD + IPv6 + WMS daemon")
-    ap.add_argument("--apn", default="3GNET", help="Data APN for IPv6 mux 9")
-    ap.add_argument("--mtu", type=int, default=1400, help="MTU for rmnet links")
+    ap.add_argument("--apn", default=cfg.get("APN", "auto"), help="Data APN (or 'auto' by PLMN)")
+    ap.add_argument("--mtu", type=int, default=int(cfg.get("MTU", "1400") or "1400"), help="Fallback MTU for rmnet links")
+    ap.add_argument("--mux-id", type=int, default=int(cfg.get("MUX_ID", "8") or "8"), help="RMNET mux ID for dual-stack PDN")
+    ap.add_argument("--debug-pdu", action="store_true", help="Enable raw PDU diagnostic log")
     ap.add_argument("--self-test", action="store_true", help="Run protocol/PDU self-tests")
     args = ap.parse_args()
     if args.self_test:
         _self_test()
         return 0
-    return ModemDaemon(args.apn, args.mtu).run()
+    webhook = os.environ.get("SMS_WEBHOOK_URL", "") or cfg.get("SMS_WEBHOOK_URL", "")
+    return ModemDaemon(args.apn, args.mtu, mux_id=args.mux_id, debug_pdu=args.debug_pdu, webhook_url=webhook).run()
 
 
 if __name__ == "__main__":

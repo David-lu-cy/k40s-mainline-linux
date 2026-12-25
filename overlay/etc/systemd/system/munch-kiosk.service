@@ -1,0 +1,25 @@
+[Unit]
+Description=Redmi K40S Wayland OLED Touch Dashboard Kiosk
+After=systemd-user-sessions.service munch-dashboard.service seatd.service
+Wants=munch-dashboard.service seatd.service
+Conflicts=getty@tty7.service
+
+[Service]
+Type=simple
+User=linux
+Group=linux
+SupplementaryGroups=video render input seat tty
+RuntimeDirectory=munch-kiosk
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/munch-kiosk
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
+ExecStartPre=+/bin/sh -c 'chvt 7 || true'
+ExecStart=/usr/local/sbin/munch-kiosk-launch.sh
+Restart=always
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

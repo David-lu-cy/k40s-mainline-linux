@@ -20,8 +20,17 @@ trap cleanup_uefi EXIT
 echo "==> Building standalone BootShim (FD_BASE=0xCE000000, FD_SIZE=0x00700000) & fetching munch_UEFI.fd..."
 # 12GB-unlocked UEFI fork (adds DDR 0x200000000-0x380000000 to munch memory map)
 EDK2_REPO="David-lu-cy/edk2-msm-munch"
-EDK2_TAG="munch-uefi-2992b3e3dbe9fa89575f37530539671a57f738c1"
-git clone --depth=1 "https://github.com/${EDK2_REPO}.git" "$STAGE/edk2-munch"
+EDK2_COMMIT="2992b3e3dbe9fa89575f37530539671a57f738c1"
+EDK2_TAG="munch-uefi-${EDK2_COMMIT}"
+UEFI_ZIP_SHA256="63f2a276cf55f2f390b52c43f17c6801297a58e89533a18daac7755f76a7a9b9"
+
+mkdir -p "$STAGE/edk2-munch"
+git -C "$STAGE/edk2-munch" init -q
+git -C "$STAGE/edk2-munch" remote add origin "https://github.com/${EDK2_REPO}.git"
+git -C "$STAGE/edk2-munch" fetch --depth=1 origin "$EDK2_COMMIT"
+git -C "$STAGE/edk2-munch" checkout -q FETCH_HEAD
+[[ "$(git -C "$STAGE/edk2-munch" rev-parse HEAD)" == "$EDK2_COMMIT" ]]
+
 make -C "$STAGE/edk2-munch/tools/BootShim" \
   CROSS_COMPILE=aarch64-linux-gnu- \
   UEFI_BASE=0xCE000000 \
@@ -30,6 +39,7 @@ make -C "$STAGE/edk2-munch/tools/BootShim" \
 
 UEFI_ZIP_URL="https://github.com/${EDK2_REPO}/releases/download/${EDK2_TAG}/uefi-installer-munch.zip"
 curl -fL --retry 3 -o "$STAGE/uefi-installer-munch.zip" "$UEFI_ZIP_URL"
+echo "${UEFI_ZIP_SHA256}  $STAGE/uefi-installer-munch.zip" | sha256sum -c -
 python3 - "$STAGE/uefi-installer-munch.zip" "$STAGE/munch_UEFI.fd" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as zf:
@@ -81,7 +91,14 @@ menuentry "Redmi K40S Mainline Linux 7.4 (224GB UFS Native)" {
     search --no-floppy --label MUNCHEFI --set=root
     echo "Loading K40S mainline Device Tree & Linux 7.4 kernel..."
     devicetree /boot/sm8250-xiaomi-munch.dtb
-    linux /boot/Image console=tty0 earlycon clk_ignore_unused pd_ignore_unused root=LABEL=LINUX_ROOT rootwait rw
+    linux /boot/Image console=tty0 earlycon clk_ignore_unused pd_ignore_unused transparent_hugepage=madvise root=LABEL=LINUX_ROOT rootwait rw
+    initrd /boot/initramfs.cpio.gz
+}
+
+menuentry "Redmi K40S Mainline Linux 7.4 (Power-Managed Domains Test)" {
+    search --no-floppy --label MUNCHEFI --set=root
+    devicetree /boot/sm8250-xiaomi-munch.dtb
+    linux /boot/Image console=tty0 transparent_hugepage=madvise root=LABEL=LINUX_ROOT rootwait rw
     initrd /boot/initramfs.cpio.gz
 }
 
@@ -93,11 +110,20 @@ menuentry "Redmi K40S USB Rescue Shell (172.16.42.1:23)" {
 }
 EOF
 
+# Embed a tiny chain-loader stub so live edits to /boot/EFI/BOOT/grub.cfg take effect immediately
+cat > "$STAGE/grub-embed.cfg" <<'EOF'
+search --no-floppy --label MUNCHEFI --set=root
+if [ -f ($root)/EFI/BOOT/grub.cfg ]; then
+    configfile ($root)/EFI/BOOT/grub.cfg
+fi
+EOF
+cat "$STAGE/grub.cfg" >> "$STAGE/grub-embed.cfg"
+
 grub-mkstandalone \
   -O arm64-efi \
   -o "$STAGE/BOOTAA64.EFI" \
   --modules="part_gpt fat ext2 efi_gop normal boot linux fdt search search_label search_fs_uuid configfile echo test sleep gzio" \
-  "boot/grub/grub.cfg=$STAGE/grub.cfg"
+  "boot/grub/grub.cfg=$STAGE/grub-embed.cfg"
 
 EFI_IMG="$STAGE/munch-efi-super.img"
 # FAT32 requires >=65,525 clusters; at 4096B/sector (-S 4096 -s 1), 512 MiB yields ~130k clusters
@@ -111,9 +137,9 @@ sudo mkdir -p "$STAGE/efi_mnt/EFI/BOOT" "$STAGE/efi_mnt/boot" "$STAGE/efi_mnt/au
 sudo cp -f "$STAGE/BOOTAA64.EFI" "$STAGE/efi_mnt/EFI/BOOT/BOOTAA64.EFI"
 sudo cp -f "$STAGE/grub.cfg" "$STAGE/efi_mnt/EFI/BOOT/grub.cfg"
 sudo cp -f "$KERNEL_IMAGE" "$STAGE/efi_mnt/boot/Image"
-# Patch DTB for verified USB NCM peripheral mode and SLPI crash-loop suppression
+# Patch DTB: keep USB Type-C dual-role OTG (device NCM + host U盘/DisplayLink) and suppress SLPI crash-loop
 dtc -I dtb -O dtb -p 1024 "$DTB_FILE" -o "$STAGE/munch-patched.dtb"
-fdtput -t s "$STAGE/munch-patched.dtb" /soc@0/usb@a6f8800/usb@a600000 dr_mode peripheral
+fdtput -t s "$STAGE/munch-patched.dtb" /soc@0/usb@a6f8800/usb@a600000 dr_mode otg
 fdtput -t s "$STAGE/munch-patched.dtb" /soc@0/remoteproc@5c00000 status fail
 sudo cp -f "$STAGE/munch-patched.dtb" "$STAGE/efi_mnt/boot/sm8250-xiaomi-munch.dtb"
 sudo cp -f "$INITRAMFS_FILE" "$STAGE/efi_mnt/boot/initramfs.cpio.gz"

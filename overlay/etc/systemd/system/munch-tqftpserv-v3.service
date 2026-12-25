@@ -1,0 +1,14 @@
+[Unit]
+Description=Redmi K40S QRTR TFTP v3 Server for Snapdragon X55 (service 4096 v3)
+After=qrtr-ns.service
+Wants=qrtr-ns.service
+Before=munch-sdx55-boot.service munch-modem.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/tqftpserv-v3 -v 3
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=Redmi K40S SDX55M QRTR IMSD (770 v1), Dual-Stack IPv6 & Real-Time WMS SMS Daemon
+After=munch-sdx55-boot.service
+Requires=munch-sdx55-boot.service
+PartOf=munch-modem.service
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/munch-modem-daemon.py
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=munch-modem.service

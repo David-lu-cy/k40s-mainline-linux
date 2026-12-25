@@ -1,0 +1,12 @@
+[Unit]
+Description=Redmi K40S USB NCM Rescue & Management Network (172.16.42.1)
+After=systemd-modules-load.service
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/munch-usb-gadget.sh
+
+[Install]
+WantedBy=multi-user.target

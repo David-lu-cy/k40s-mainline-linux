@@ -1,0 +1,25 @@
+[Unit]
+Description=Redmi K40S OLED Metrics & Burn-in Guard Server (:8090)
+After=network.target
+
+[Service]
+Type=simple
+User=munch-dash
+Group=munch-dash
+SupplementaryGroups=input video
+EnvironmentFile=-/etc/default/munch-dashboard
+RuntimeDirectory=munch-dashboard
+RuntimeDirectoryMode=0755
+StateDirectory=munch-dashboard
+StateDirectoryMode=0700
+ExecStartPre=+/bin/sh -c 'install -d -m 0750 -o root -g munch-dash /etc/munch-dashboard && if [ ! -s /etc/munch-dashboard/token ]; then head -c 24 /dev/urandom | od -An -tx1 | tr -d " \n" > /etc/munch-dashboard/token; fi && chown munch-dash:munch-dash /etc/munch-dashboard/token && chmod 0600 /etc/munch-dashboard/token && chgrp video /sys/class/backlight/*/brightness /sys/class/backlight/*/bl_power 2>/dev/null || true && chmod 0664 /sys/class/backlight/*/brightness /sys/class/backlight/*/bl_power 2>/dev/null || true'
+ExecStart=/usr/bin/python3 /usr/local/bin/munch-dashboard.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

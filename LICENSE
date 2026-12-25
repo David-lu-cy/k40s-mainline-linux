@@ -1,0 +1,28 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+Copyright (c) 2026 K40S Mainline Linux Contributors
+
+This project (build scripts, systemd units, QRTR/QMI integration daemons,
+firmware overlay packer, and OLED dashboard) is distributed under the terms
+of the GNU General Public License, version 2 only (GPL-2.0-only), in order to
+remain license-compatible with the Linux kernel and SDX55M mainline utilities
+compiled and packaged by the build pipeline.
+
+Full text of the GNU General Public License version 2:
+https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+-------------------------------------------------------------------------------
+Third-Party & Upstream Component License Summary
+-------------------------------------------------------------------------------
+1. Mainline Linux Kernel (`olzhas0986/linux`, `munch` branch)
+   - License: GPL-2.0-only (with Linux-syscall-note)
+2. SDX55M Modem Utilities (`olzhas0986/munch-6.18`, `sdx55-boot.c`, `sdx55-qmi.c`, `rmnetctl.c`)
+   - License: GPL-2.0-only
+3. QRTR TFTP Protocol Reference (`linux-msm/tqftpserv`)
+   - Upstream License: BSD-3-Clause (GPL-2.0 compatible)
+4. EDK2 UEFI Bootloader (`0xSelenicDove/edk2-msm-munch` / `David-lu-cy/edk2-msm-munch`)
+   - License: BSD-2-Clause-Patent (GPLDrivers/SimpleInit components under GPL-2.0)
+
+Proprietary Qualcomm / OEM signed firmware blobs are NOT included in or
+distributed by this repository; users must extract them locally from their own
+retail device.

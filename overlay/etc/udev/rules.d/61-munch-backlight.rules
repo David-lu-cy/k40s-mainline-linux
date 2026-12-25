@@ -1,0 +1,1 @@
+SUBSYSTEM=="backlight", ACTION=="add|change", RUN+="/bin/chgrp video /sys%p/brightness /sys%p/bl_power", RUN+="/bin/chmod 0664 /sys%p/brightness /sys%p/bl_power"

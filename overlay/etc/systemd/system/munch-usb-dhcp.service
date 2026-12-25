@@ -1,0 +1,14 @@
+[Unit]
+Description=Redmi K40S USB NCM DHCPv4 Server (172.16.42.10-50)
+After=munch-usb-gadget.service
+Requires=munch-usb-gadget.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'ip link set usb0 up 2>/dev/null || true; ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true'
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --port=0 --interface=usb0 --bind-dynamic --dhcp-range=172.16.42.10,172.16.42.50,255.255.255.0,12h --dhcp-option=3 --dhcp-option=6 --pid-file=/run/dnsmasq-usb0.pid
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

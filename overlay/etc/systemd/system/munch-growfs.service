@@ -1,0 +1,13 @@
+[Unit]
+Description=Expand native UFS 3.1 rootfs to full 224.8 GiB userdata partition on first boot
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=local-fs.target
+ConditionPathExists=!/var/lib/munch-growfs.done
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'DEV="$(findmnt -n -o SOURCE /)" && resize2fs "$DEV" && touch /var/lib/munch-growfs.done'
+
+[Install]
+WantedBy=local-fs.target

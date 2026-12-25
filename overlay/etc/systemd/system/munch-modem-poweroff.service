@@ -1,0 +1,14 @@
+[Unit]
+Description=Cleanly power down SDX55M before host reboot/shutdown
+DefaultDependencies=no
+Before=shutdown.target reboot.target halt.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/munch-modem-ctl.sh poweroff
+TimeoutStopSec=6
+
+[Install]
+WantedBy=multi-user.target

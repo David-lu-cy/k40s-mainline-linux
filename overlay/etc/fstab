@@ -1,0 +1,2 @@
+LABEL=LINUX_ROOT  /      ext4  errors=remount-ro,noatime  0  1
+LABEL=MUNCHEFI    /boot  vfat  nofail,noatime             0  2
