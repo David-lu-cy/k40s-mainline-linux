@@ -425,7 +425,7 @@ def serve(version: int, debug: bool) -> int:
 
                 is_write = opcode == OP_WRQ
                 real = resolve_path(filename, write_mode=is_write)
-                if debug or True:
+                if debug:
                     print(f"tqftpserv-v3: {'WRQ' if is_write else 'RRQ'} {filename} -> {real or 'ENOENT'} (from {node}:{port})", flush=True)
 
                 if is_write:

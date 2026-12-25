@@ -60,7 +60,7 @@ jobs:
       - name: Run ShellCheck, Ruff, Unit Tests & Daemon Self-Tests
         run: |
           shellcheck scripts/*.sh overlay/usr/local/sbin/*.sh
-          ruff check scripts/*.py overlay/usr/local/bin/*.py overlay/usr/local/sbin/*.py overlay/usr/local/sbin/tqftpserv-v3 tests/*.py
+          ruff check --isolated --select E4,E7,E9,F,W,B scripts/*.py overlay/usr/local/bin/*.py overlay/usr/local/sbin/*.py overlay/usr/local/sbin/tqftpserv-v3 tests/*.py
           python3 -m unittest discover -s tests -v
           python3 overlay/usr/local/bin/munch-dashboard.py --self-test
           python3 overlay/usr/local/sbin/munch-modem-daemon.py --self-test
