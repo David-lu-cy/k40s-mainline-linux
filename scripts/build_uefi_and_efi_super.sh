@@ -12,7 +12,9 @@ STAGE="$(mktemp -d)"
 LOOP_DEV=""
 cleanup_uefi() {
   sudo umount -lf "$STAGE/efi_mnt" 2>/dev/null || true
-  [[ -n "$LOOP_DEV" ]] && sudo losetup -d "$LOOP_DEV" 2>/dev/null || true
+  if [[ -n "$LOOP_DEV" ]]; then
+    sudo losetup -d "$LOOP_DEV" 2>/dev/null || true
+  fi
   rm -rf "$STAGE"
 }
 trap cleanup_uefi EXIT

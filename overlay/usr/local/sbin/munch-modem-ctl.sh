@@ -208,7 +208,9 @@ case "$ACTION" in
       [[ -d "/sys/class/net/$cand" ]] && { PARENT_IF="$cand"; break; }
     done
     for f in /proc/sys/net/ipv4/conf/all/rp_filter /proc/sys/net/ipv4/conf/default/rp_filter "/proc/sys/net/ipv4/conf/$PARENT_IF/rp_filter"; do
-      [[ -w "$f" ]] && echo 0 > "$f" 2>/dev/null || true
+      if [[ -w "$f" ]]; then
+        echo 0 > "$f" 2>/dev/null || true
+      fi
     done
     ip link set "$PARENT_IF" up || true
     /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_data0 "$MUX_ID" 1 2>/dev/null || true
@@ -216,11 +218,15 @@ case "$ACTION" in
     /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_ims0 10 1 2>/dev/null || true
     /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_ims1 11 1 2>/dev/null || true
     for ifc in rmnet_data0 rmnet_data1 rmnet_ims0 rmnet_ims1; do
-      [[ -w "/proc/sys/net/ipv4/conf/$ifc/rp_filter" ]] && echo 0 > "/proc/sys/net/ipv4/conf/$ifc/rp_filter" 2>/dev/null || true
+      if [[ -w "/proc/sys/net/ipv4/conf/$ifc/rp_filter" ]]; then
+        echo 0 > "/proc/sys/net/ipv4/conf/$ifc/rp_filter" 2>/dev/null || true
+      fi
     done
     # Distribute rmnet & MHI packet softirqs across Cortex-A55 efficiency cores (cpu0-3 = 0x0f)
     for rq in /sys/class/net/"$PARENT_IF"/queues/rx-*/rps_cpus /sys/class/net/rmnet_data0/queues/rx-*/rps_cpus; do
-      [[ -w "$rq" ]] && echo 0f > "$rq" 2>/dev/null || true
+      if [[ -w "$rq" ]]; then
+        echo 0f > "$rq" 2>/dev/null || true
+      fi
     done
     ip link set rmnet_data0 mtu "$MTU" up 2>/dev/null || true
     ip link set rmnet_data1 mtu "$MTU" up 2>/dev/null || true
@@ -260,7 +266,9 @@ case "$ACTION" in
     if ! [[ "$EFF_MTU" =~ ^[0-9]+$ ]] || (( EFF_MTU < 1280 || EFF_MTU > 1500 )); then
       EFF_MTU="1400"
     fi
-    [[ -w /proc/sys/net/ipv4/conf/rmnet_data0/rp_filter ]] && echo 0 > /proc/sys/net/ipv4/conf/rmnet_data0/rp_filter 2>/dev/null || true
+    if [[ -w /proc/sys/net/ipv4/conf/rmnet_data0/rp_filter ]]; then
+      echo 0 > /proc/sys/net/ipv4/conf/rmnet_data0/rp_filter 2>/dev/null || true
+    fi
     ip link set rmnet_data0 mtu "$EFF_MTU" up
     ip -4 addr flush dev rmnet_data0
     ip -4 addr add "${IP}/${PREFIX:-32}" dev rmnet_data0

@@ -26,7 +26,9 @@ if [ "$HOST_MODE" -eq 1 ]; then
   # Cleanly release gadget UDC so dwc3 XHCI host mode enumerates OTG drives & DisplayLink displays
   if [ -w "$GADGET/UDC" ]; then
     cur_udc="$(cat "$GADGET/UDC" 2>/dev/null || true)"
-    [ -n "$cur_udc" ] && echo "" > "$GADGET/UDC" 2>/dev/null || true
+    if [ -n "$cur_udc" ]; then
+      echo "" > "$GADGET/UDC" 2>/dev/null || true
+    fi
   fi
   exit 0
 fi
@@ -48,7 +50,9 @@ fi
 
 CUR_UDC="$(cat "$GADGET/UDC" 2>/dev/null || true)"
 if [ "$CUR_UDC" != "$UDC" ]; then
-  [ -n "$CUR_UDC" ] && echo "" > "$GADGET/UDC" 2>/dev/null || true
+  if [ -n "$CUR_UDC" ]; then
+    echo "" > "$GADGET/UDC" 2>/dev/null || true
+  fi
   echo "$UDC" > "$GADGET/UDC" 2>/dev/null || true
 fi
 
