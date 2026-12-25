@@ -206,8 +206,12 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
         self.assertIn("mkfs.vfat -F 32 -S 4096 -s 1", uefi_sh)
         self.assertIn("David-lu-cy/edk2-msm-munch", uefi_sh)
         self.assertIn("sha256sum -c", uefi_sh)
-        self.assertIn("dr_mode otg", uefi_sh)
-        self.assertNotIn("dr_mode peripheral", uefi_sh)
+        self.assertIn("dr_mode peripheral", uefi_sh)
+        self.assertIn("sm8250-xiaomi-munch-host.dtb", uefi_sh)
+        self.assertIn("fdtput -d", uefi_sh)
+
+        initrd_sh = (ROOT / "scripts" / "build_initramfs.sh").read_text(encoding="utf-8")
+        self.assertIn("chmod 0666 /dev/null", initrd_sh)
 
         modem_tools = (ROOT / "scripts" / "build_modem_tools.sh").read_text(encoding="utf-8")
         self.assertRegex(modem_tools, r'MODEM_TOOLS_COMMIT="[0-9a-f]{40}"')
@@ -215,6 +219,7 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
 
         ksrc = (ROOT / "scripts" / "resolve_kernel_source.sh").read_text(encoding="utf-8")
         self.assertRegex(ksrc, r'DEFAULT_KERNEL_SHA="[0-9a-f]{40}"')
+        self.assertIn("TCP_CONG_ADVANCED", ksrc)
         self.assertIn("TCP_CONG_BBR", ksrc)
         self.assertIn("NET_SCH_FQ", ksrc)
         self.assertIn("DYNAMIC_FTRACE", ksrc)

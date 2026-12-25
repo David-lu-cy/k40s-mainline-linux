@@ -176,6 +176,8 @@ if [ "$FORCE_RESCUE" -eq 0 ]; then
             chroot /mnt/root /usr/sbin/depmod -a "$KREL" 2>/dev/null || chroot /mnt/root /sbin/depmod -a "$KREL" 2>/dev/null || true
           fi
           rm -f /mnt/root/tmp/kernel-modules-munch.tar.zst /mnt/root/tmp/munch-efi-super.img.zst /mnt/root/tmp/munch-efi-super.img 2>/dev/null || true
+          # BusyBox mdev defaults /dev/null to 0660; ensure world-writable character nodes before switch_root so early non-root dbus.service never hits EACCES
+          chmod 0666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/ptmx 2>/dev/null || true
           sync
           echo "[init] Switching root into $ROOT_DEV..."
           umount -l /dev/pts /sys/kernel/config 2>/dev/null || true

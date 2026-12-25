@@ -2,6 +2,7 @@
 Description=Redmi K40S QRTR TFTP v3 Server for Snapdragon X55 (service 4096 v3)
 After=qrtr-ns.service
 Wants=qrtr-ns.service
+Conflicts=tqftpserv.service
 Before=munch-sdx55-boot.service munch-modem.service
 
 [Service]

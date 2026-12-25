@@ -7,8 +7,8 @@
 | 设备 | Redmi K40S / POCO F4（`munch`，SM8250-AC，12 GB RAM + 256 GB UFS 3.1） |
 | 系统 | Debian 13 `trixie` arm64，主线 Linux 7.4（BORE + MGLRU + TCP BBR/`fq` + FTRACE/eBPF + 4 GiB ZSTD-ZRAM） |
 | 启动链 | 原厂 XBL/ABL → EDK2 UEFI（`boot_a`/`boot_b`）→ GRUB（`super`）→ ext4 根分区（`userdata`，`fast_commit` + `fstrim`） |
-| 联网 | USB NCM 网卡（`172.16.42.1`）与 Type-C OTG 双角色切换、Wi-Fi 6、5G SA 双栈（多运营商自动 APN）+ IMS 短信 |
-| 界面 | 横屏 60Hz OLED 触控仪表盘（`:8090`，非 `root` 降权 + Bearer Token 鉴权 + `wlopm` 真熄屏），可选 `headless-server` |
+| 联网 | USB NCM 网卡（`172.16.42.1`）与 GRUB Type-C Host/OTG 模式切换、Wi-Fi 6、5G SA 双栈（多运营商自动 APN）+ IMS 短信 |
+| 界面 | 横屏 60Hz OLED 触控仪表盘（`:8090`，非 `root` 降权 + Bearer Token 鉴权 + `wlr-randr` DPMS 真熄屏），可选 `headless-server` |
 
 ---
 
@@ -16,8 +16,8 @@
 
 - **整机裸分区直挂**：不改动 GPT 分区表。原 `super` 分区（4096 扇区 FAT32，`LABEL=MUNCHEFI`）作为 UEFI/GRUB `/boot`，整块 `userdata`（约 224 GiB，`LABEL=LINUX_ROOT`）作为原生 `ext4` 根分区 `/`，首次启动自动扩容占满，启用 `fast_commit`、UFS `none` 调度器与定时 `fstrim.timer`。
 - **12 GB 内存完整映射**：使用 [`David-lu-cy/edk2-msm-munch`](https://github.com/David-lu-cy/edk2-msm-munch) 固定构建产物（锁死 Commit SHA 与 SHA256），追加 `0x200000000–0x380000000` 高位 DDR 映射，系统可见约 **11.2 GiB** 物理内存。
-- **USB Type-C OTG 双角色与 SLPI 稳定性处理**：DTB 保留 `dr_mode = "otg"`，接电脑自动作为 USB NCM 网卡（`172.16.42.1`），接 Type-C 扩展坞自动释放 UDC 切换为 Host 模式驱动 U 盘或 DisplayLink 外接屏；因主线传感器协处理器稳定性限制，DTB 中已将 SLPI（`remoteproc@5c00000`）设为 `status = "fail"`（故 `slpi.mbn` 为可选固件）。
-- **低功耗 60Hz 原生旋转仪表盘**：`munch-dashboard.service` 以专用非特权用户 `munch-dash`（`ProtectSystem=strict`、`NoNewPrivileges=yes`）运行，后台单线程定时缓存采样；Wayland Kiosk 通过 `wlr-randr` 切换至 **60Hz + 原生 90°/270° 合成旋转**，45 秒超时联动 `bl_power` 与 `wlopm --off` 关闭显示链路并暂停前端重绘；所有写接口与跨机短信读取强制校验 `/etc/munch-dashboard/token`（`0600`）。
+- **USB 外设/Host 双设备树与 SLPI 稳定性处理**：真机验证确认上游 Linux 7.4 `dwc3-qcom-legacy` 配合 `pm8150b-charger` `extcon` 与延迟探测的 `pm8150b-typec` 会在充电检测阶段清除 `QSCRATCH` `UTMI_OTG_VBUS_VALID` 导致电脑无法枚举 USB NCM；因此默认 `/boot/sm8250-xiaomi-munch.dtb` 移除 `extcon`/`usb-role-switch` 并固定 `dr_mode = "peripheral"` 确保 `172.16.42.1` NCM 100% 稳定枚举，同时在 `/boot/sm8250-xiaomi-munch-host.dtb` 与 GRUB 菜单提供 `USB-C Host / OTG Mode` 供驱动 Type-C U 盘或 DisplayLink 外接屏；DTB 中已将 SLPI（`remoteproc@5c00000`）设为 `status = "fail"`（`slpi.mbn` 为可选固件）。
+- **低功耗 60Hz 原生旋转仪表盘**：`munch-dashboard.service` 以专用非特权用户 `munch-dash`（`ProtectSystem=strict`、`NoNewPrivileges=yes`）运行，后台单线程定时缓存采样；Wayland Kiosk 通过 `wlr-randr` 切换至 **60Hz + 原生 90°/270° 合成旋转**，45 秒超时联动 `bl_power` 与 `wlr-randr --off`（兼容 `wlopm`）关闭 DRM DPMS 显示链路并暂停前端重绘；所有写接口与跨机短信读取强制校验 `/etc/munch-dashboard/token`（`0600`）。
 - **多运营商 5G SA + SMS-over-IMS**：`tqftpserv-v3`、`sdx55-boot`、`munch-modem-daemon` 与 `munch-modem` 拆分为独立 systemd 服务单元；自动按 SIM 卡 PLMN 匹配移动（`cmnet`）/ 联通（`3gnet`）/ 电信（`ctnet`）/ 广电（`cbnet`）APN 与运营商动态 MTU，DNS 经 `systemd-resolved` 按接口管理不覆盖 Wi-Fi DNS；基带校准与 EFS 分区全程内核级只读（`blockdev --setro`），未插卡时优雅退出（`exit 2`）不循环重启。
 - **安全基线**：镜像清理克隆态 `ssh_host_*` 与 `/etc/machine-id`（首次开机唯一生成），默认 `nftables` 仅对 `lo` 与物理 `usb0` 放行入站管理流量，支持构建期注入 `SSH_AUTHORIZED_KEY` 并禁用密码登录。
 

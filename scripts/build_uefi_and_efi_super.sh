@@ -104,6 +104,13 @@ menuentry "Redmi K40S Mainline Linux 7.4 (Power-Managed Domains Test)" {
     initrd /boot/initramfs.cpio.gz
 }
 
+menuentry "Redmi K40S Mainline Linux 7.4 (USB-C Host / OTG Mode)" {
+    search --no-floppy --label MUNCHEFI --set=root
+    devicetree /boot/sm8250-xiaomi-munch-host.dtb
+    linux /boot/Image console=tty0 earlycon clk_ignore_unused pd_ignore_unused transparent_hugepage=madvise root=LABEL=LINUX_ROOT rootwait rw
+    initrd /boot/initramfs.cpio.gz
+}
+
 menuentry "Redmi K40S USB Rescue Shell (172.16.42.1:23)" {
     search --no-floppy --label MUNCHEFI --set=root
     devicetree /boot/sm8250-xiaomi-munch.dtb
@@ -141,11 +148,18 @@ sudo mkdir -p "$STAGE/efi_mnt/EFI/BOOT" "$STAGE/efi_mnt/boot" "$STAGE/efi_mnt/au
 sudo cp -f "$STAGE/BOOTAA64.EFI" "$STAGE/efi_mnt/EFI/BOOT/BOOTAA64.EFI"
 sudo cp -f "$STAGE/grub.cfg" "$STAGE/efi_mnt/EFI/BOOT/grub.cfg"
 sudo cp -f "$KERNEL_IMAGE" "$STAGE/efi_mnt/boot/Image"
-# Patch DTB: keep USB Type-C dual-role OTG (device NCM + host U盘/DisplayLink) and suppress SLPI crash-loop
+# Patch DTB: in Linux 7.4 dwc3-qcom-legacy + qcom-smbx-charger, extcon APSD & deferred pm8150b-typec
+# clear QSCRATCH UTMI_OTG_VBUS_VALID and prevent USB NCM enumeration; remove extcon/usb-role-switch
+# for deterministic peripheral NCM by default, and provide a companion host DTB for Type-C OTG drives/DisplayLink.
 dtc -I dtb -O dtb -p 1024 "$DTB_FILE" -o "$STAGE/munch-patched.dtb"
-fdtput -t s "$STAGE/munch-patched.dtb" /soc@0/usb@a6f8800/usb@a600000 dr_mode otg
+fdtput -d "$STAGE/munch-patched.dtb" /soc@0/usb@a6f8800 extcon || true
+fdtput -d "$STAGE/munch-patched.dtb" /soc@0/usb@a6f8800/usb@a600000 usb-role-switch || true
+fdtput -t s "$STAGE/munch-patched.dtb" /soc@0/usb@a6f8800/usb@a600000 dr_mode peripheral
 fdtput -t s "$STAGE/munch-patched.dtb" /soc@0/remoteproc@5c00000 status fail
+cp -f "$STAGE/munch-patched.dtb" "$STAGE/munch-host.dtb"
+fdtput -t s "$STAGE/munch-host.dtb" /soc@0/usb@a6f8800/usb@a600000 dr_mode host
 sudo cp -f "$STAGE/munch-patched.dtb" "$STAGE/efi_mnt/boot/sm8250-xiaomi-munch.dtb"
+sudo cp -f "$STAGE/munch-host.dtb" "$STAGE/efi_mnt/boot/sm8250-xiaomi-munch-host.dtb"
 sudo cp -f "$INITRAMFS_FILE" "$STAGE/efi_mnt/boot/initramfs.cpio.gz"
 sudo sync
 sudo umount "$STAGE/efi_mnt"

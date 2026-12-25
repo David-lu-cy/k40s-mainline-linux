@@ -8,8 +8,7 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
-ExecStartPre=/usr/local/sbin/munch-modem-ctl.sh setup-sim-and-net
-ExecStart=/usr/local/sbin/munch-modem-ctl.sh bearer-loop
+ExecStart=/usr/local/sbin/munch-modem-ctl.sh start
 TimeoutStartSec=150
 TimeoutStopSec=10
 Restart=on-failure

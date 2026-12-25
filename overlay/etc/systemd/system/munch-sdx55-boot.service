@@ -3,7 +3,6 @@ Description=Redmi K40S SDX55M Flashless Sahara & RAM-Backed EFS Daemon (Read-Onl
 After=qrtr-ns.service pd-mapper.service munch-tqftpserv-v3.service
 Requires=munch-tqftpserv-v3.service
 Wants=qrtr-ns.service pd-mapper.service
-PartOf=munch-modem.service
 StartLimitIntervalSec=120
 StartLimitBurst=3
 

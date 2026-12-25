@@ -50,6 +50,7 @@ populate_base_tree() {
     "$root_dir/lib/firmware/qcom/sdx55m" \
     "$root_dir/boot"
   sudo cp -a "$REPO_ROOT/overlay/." "$root_dir/"
+  sudo find "$root_dir/usr/local" -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
   sudo cp -f "$modem_bins"/* "$root_dir/usr/local/sbin/"
   sudo chmod 0755 \
     "$root_dir/usr/local/bin/munch-dashboard.py" \
@@ -91,8 +92,9 @@ for opt_pkg in protection-domain-mapper rmtfs tqftpserv qrtr-tools libqmi-utils 
   fi
 done
 
-# Never let stock rmtfs touch physical EFS partitions; SDX55M uses RAM-backed sdx55-boot
-systemctl disable rmtfs.service 2>/dev/null || true
+# Never let stock rmtfs touch physical EFS partitions, nor stock tqftpserv (v1) collide with tqftpserv-v3 (v3)
+systemctl disable rmtfs.service tqftpserv.service 2>/dev/null || true
+systemctl mask rmtfs.service tqftpserv.service 2>/dev/null || true
 
 if [[ "$UI_MODE" == "dashboard-a" ]]; then
   apt-get install -y --no-install-recommends \

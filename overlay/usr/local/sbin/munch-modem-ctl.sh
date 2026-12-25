@@ -67,6 +67,146 @@ ensure_primary_dds() {
   done
 }
 
+setup_sim_and_net() {
+  set_pcie_pm on
+  echo "[modem] Waiting up to 60s for SDX55M Sahara boot & EFS RAM channel..."
+  for _ in $(seq 1 60); do
+    compgen -G "/sys/class/*/mhi_efs" >/dev/null && break
+    sleep 1
+  done
+  for _ in $(seq 1 30); do
+    /usr/local/sbin/sdx55-qmi -t 1500 lookup 2 >/dev/null 2>&1 && break
+    sleep 1
+  done
+  if ! /usr/local/sbin/sdx55-qmi -t 2000 lookup 2 >/dev/null 2>&1; then
+    echo "[modem] SDX55M QMI DMS did not come up in time." >&2
+    exit 1
+  fi
+
+  QRTR_NODE="$(/usr/local/sbin/sdx55-qmi -t 2000 lookup 2 2>/dev/null | awk 'NR==1{print $4}')"
+  QRTR_URI="qrtr://${QRTR_NODE:-3}"
+  echo "[modem] SDX55M QMI ready on $QRTR_URI; polling UIM slot status (up to 12s)..."
+  sleep 3
+
+  if command -v qmicli >/dev/null 2>&1; then
+    SLOT_OUT=""
+    for _ in $(seq 1 6); do
+      SLOT_OUT="$(qmicli -p -d "$QRTR_URI" --uim-get-slot-status 2>/dev/null || true)"
+      if echo "$SLOT_OUT" | grep -qi "Card status: *'present'"; then
+        break
+      fi
+      sleep 2
+    done
+    if [[ -n "$SLOT_OUT" ]] && ! echo "$SLOT_OUT" | grep -qi "Card status: *'present'"; then
+      echo "[modem] No SIM card detected in any physical slot; entering idle standby (exit 2)."
+      write_status "false" "未插 SIM 卡 (待机)"
+      set_pcie_pm "$PCIE_RUNTIME_PM"
+      exit 2
+    fi
+
+    SLOT2_ACTIVE=0
+    if echo "$SLOT_OUT" | grep -A6 "Physical slot 2:" | grep -qi "Slot status: *'active'" && \
+       echo "$SLOT_OUT" | grep -A6 "Physical slot 2:" | grep -qi "Logical slot: *'1'"; then
+      SLOT2_ACTIVE=1
+    fi
+    if [[ "$SLOT2_ACTIVE" == "0" ]]; then
+      if [[ "$SIM_SLOT" == "2" ]] || { [[ "$SIM_SLOT" == "auto" ]] && \
+         echo "$SLOT_OUT" | grep -A5 "Physical slot 1:" | grep -qi "absent" && \
+         echo "$SLOT_OUT" | grep -A5 "Physical slot 2:" | grep -qi "present"; }; then
+        echo "[modem] Switching Logical Slot 1 -> Physical Slot 2..."
+        qmicli -p -d "$QRTR_URI" --uim-switch-slot=2 >/dev/null 2>&1 || true
+        sleep 3
+      fi
+    fi
+
+    for _ in $(seq 1 8); do
+      CARD_ST="$(qmicli -p -d "$QRTR_URI" --uim-get-card-status 2>/dev/null || true)"
+      echo "$CARD_ST" | grep -q "Application state: *'ready'" && break
+      if echo "$CARD_ST" | grep -q "Primary GW: *session doesn't exist"; then
+        AID="$(echo "$CARD_ST" | awk '/Application ID:/{getline; gsub(/[[:space:]]/,""); print; exit}')"
+        if [[ -n "$AID" ]]; then
+          echo "[modem] Activating Primary GW USIM provisioning session (AID=$AID)..."
+          qmicli -p -d "$QRTR_URI" --uim-change-provisioning-session="slot=1,activate=yes,session-type=primary-gw-provisioning,aid=$AID" >/dev/null 2>&1 || true
+          sleep 3
+        fi
+      fi
+      sleep 1
+    done
+  fi
+
+  PARENT_IF="mhi_hwip0"
+  for cand in mhi_hwip0 rmnet_mhi0 wwan0; do
+    [[ -d "/sys/class/net/$cand" ]] && { PARENT_IF="$cand"; break; }
+  done
+  for f in /proc/sys/net/ipv4/conf/all/rp_filter /proc/sys/net/ipv4/conf/default/rp_filter "/proc/sys/net/ipv4/conf/$PARENT_IF/rp_filter"; do
+    if [[ -w "$f" ]]; then
+      echo 0 > "$f" 2>/dev/null || true
+    fi
+  done
+  ip link set "$PARENT_IF" up || true
+  /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_data0 "$MUX_ID" 1 2>/dev/null || true
+  /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_data1 9 1 2>/dev/null || true
+  /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_ims0 10 1 2>/dev/null || true
+  /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_ims1 11 1 2>/dev/null || true
+  for ifc in rmnet_data0 rmnet_data1 rmnet_ims0 rmnet_ims1; do
+    if [[ -w "/proc/sys/net/ipv4/conf/$ifc/rp_filter" ]]; then
+      echo 0 > "/proc/sys/net/ipv4/conf/$ifc/rp_filter" 2>/dev/null || true
+    fi
+  done
+  # Distribute rmnet & MHI packet softirqs across Cortex-A55 efficiency cores (cpu0-3 = 0x0f)
+  for rq in /sys/class/net/"$PARENT_IF"/queues/rx-*/rps_cpus /sys/class/net/rmnet_data0/queues/rx-*/rps_cpus; do
+    if [[ -w "$rq" ]]; then
+      echo 0f > "$rq" 2>/dev/null || true
+    fi
+  done
+  ip link set rmnet_data0 mtu "$MTU" up 2>/dev/null || true
+  ip link set rmnet_data1 mtu "$MTU" up 2>/dev/null || true
+
+  ensure_primary_dds
+  echo "[modem] Putting SDX55M into ONLINE operating mode..."
+  for _ in $(seq 1 30); do
+    if /usr/local/sbin/sdx55-qmi -t 3000 online; then
+      break
+    fi
+    sleep 2
+  done
+  ensure_primary_dds
+
+  NET_ST=""
+  echo "[modem] Waiting up to 45s for cellular network registration..."
+  for step in $(seq 1 45); do
+    NET_ST="$(/usr/local/sbin/sdx55-qmi -t 2000 network 2>/dev/null || true)"
+    echo "[modem] network ($step/45): $NET_ST"
+    [[ "$NET_ST" == registered* ]] && break
+    if (( step % 10 == 0 )); then
+      /usr/local/sbin/sdx55-qmi -t 3000 online >/dev/null 2>&1 || true
+    fi
+    sleep 1
+  done
+
+  RESOLVED_APN="$(resolve_apn_for_plmn "$NET_ST")"
+  printf 'RESOLVED_APN="%s"\n' "$RESOLVED_APN" > "$RUN_DIR/resolved.env"
+  echo "[modem] Resolved carrier APN=$RESOLVED_APN; applying PCIe runtime PM policy ($PCIE_RUNTIME_PM)"
+  set_pcie_pm "$PCIE_RUNTIME_PM"
+}
+
+run_bearer_loop() {
+  RESOLVED_APN=""
+  # shellcheck source=/dev/null
+  [[ -f "$RUN_DIR/resolved.env" ]] && source "$RUN_DIR/resolved.env"
+  if [[ -z "$RESOLVED_APN" ]]; then
+    NET_ST="$(/usr/local/sbin/sdx55-qmi -t 2000 network 2>/dev/null || true)"
+    RESOLVED_APN="$(resolve_apn_for_plmn "$NET_ST")"
+  fi
+  while true; do
+    /usr/local/sbin/sdx55-qmi -t 10000 connect -a "$RESOLVED_APN" -e 4 -m "$MUX_ID" -H "/usr/local/sbin/munch-modem-ctl.sh on-connect" || true
+    echo "[modem] Data session ended; retrying in 5s..."
+    sleep 5
+    ensure_primary_dds
+    /usr/local/sbin/sdx55-qmi -t 3000 online >/dev/null 2>&1 || true
+  done
+}
+
 case "$ACTION" in
   poweroff)
     # Only invoked by munch-modem-poweroff.service on host reboot/shutdown so SBL does not enter RAM-dump mode
@@ -144,119 +284,7 @@ case "$ACTION" in
     ;;
 
   setup-sim-and-net)
-    set_pcie_pm on
-    echo "[modem] Waiting up to 60s for SDX55M Sahara boot & EFS RAM channel..."
-    for _ in $(seq 1 60); do
-      compgen -G "/sys/class/*/mhi_efs" >/dev/null && break
-      sleep 1
-    done
-    for _ in $(seq 1 30); do
-      /usr/local/sbin/sdx55-qmi -t 1500 lookup 2 >/dev/null 2>&1 && break
-      sleep 1
-    done
-    if ! /usr/local/sbin/sdx55-qmi -t 2000 lookup 2 >/dev/null 2>&1; then
-      echo "[modem] SDX55M QMI DMS did not come up in time." >&2
-      exit 1
-    fi
-
-    QRTR_NODE="$(/usr/local/sbin/sdx55-qmi -t 2000 lookup 2 2>/dev/null | awk 'NR==1{print $4}')"
-    QRTR_URI="qrtr://${QRTR_NODE:-3}"
-    echo "[modem] SDX55M QMI ready on $QRTR_URI; allowing 3s for TFTP v3 carrier MCFG load..."
-    sleep 3
-
-    if command -v qmicli >/dev/null 2>&1; then
-      SLOT_OUT="$(qmicli -p -d "$QRTR_URI" --uim-get-slot-status 2>/dev/null || true)"
-      if [[ -n "$SLOT_OUT" ]] && ! echo "$SLOT_OUT" | grep -qi "Card status: *'present'"; then
-        echo "[modem] No SIM card detected in any physical slot; entering idle standby (exit 2)."
-        write_status "false" "未插 SIM 卡 (待机)"
-        set_pcie_pm "$PCIE_RUNTIME_PM"
-        exit 2
-      fi
-
-      SLOT2_ACTIVE=0
-      if echo "$SLOT_OUT" | grep -A6 "Physical slot 2:" | grep -qi "Slot status: *'active'" && \
-         echo "$SLOT_OUT" | grep -A6 "Physical slot 2:" | grep -qi "Logical slot: *'1'"; then
-        SLOT2_ACTIVE=1
-      fi
-      if [[ "$SLOT2_ACTIVE" == "0" ]]; then
-        if [[ "$SIM_SLOT" == "2" ]] || { [[ "$SIM_SLOT" == "auto" ]] && \
-           echo "$SLOT_OUT" | grep -A5 "Physical slot 1:" | grep -qi "absent" && \
-           echo "$SLOT_OUT" | grep -A5 "Physical slot 2:" | grep -qi "present"; }; then
-          echo "[modem] Switching Logical Slot 1 -> Physical Slot 2..."
-          qmicli -p -d "$QRTR_URI" --uim-switch-slot=2 >/dev/null 2>&1 || true
-          sleep 3
-        fi
-      fi
-
-      for _ in $(seq 1 5); do
-        CARD_ST="$(qmicli -p -d "$QRTR_URI" --uim-get-card-status 2>/dev/null || true)"
-        echo "$CARD_ST" | grep -q "Application state: *'ready'" && break
-        if echo "$CARD_ST" | grep -q "Primary GW: *session doesn't exist"; then
-          AID="$(echo "$CARD_ST" | awk '/Application ID:/{getline; gsub(/[[:space:]]/,""); print; exit}')"
-          if [[ -n "$AID" ]]; then
-            echo "[modem] Activating Primary GW USIM provisioning session (AID=$AID)..."
-            qmicli -p -d "$QRTR_URI" --uim-change-provisioning-session="slot=1,activate=yes,session-type=primary-gw-provisioning,aid=$AID" >/dev/null 2>&1 || true
-            sleep 3
-          fi
-        fi
-        sleep 1
-      done
-    fi
-
-    PARENT_IF="mhi_hwip0"
-    for cand in mhi_hwip0 rmnet_mhi0 wwan0; do
-      [[ -d "/sys/class/net/$cand" ]] && { PARENT_IF="$cand"; break; }
-    done
-    for f in /proc/sys/net/ipv4/conf/all/rp_filter /proc/sys/net/ipv4/conf/default/rp_filter "/proc/sys/net/ipv4/conf/$PARENT_IF/rp_filter"; do
-      if [[ -w "$f" ]]; then
-        echo 0 > "$f" 2>/dev/null || true
-      fi
-    done
-    ip link set "$PARENT_IF" up || true
-    /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_data0 "$MUX_ID" 1 2>/dev/null || true
-    /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_data1 9 1 2>/dev/null || true
-    /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_ims0 10 1 2>/dev/null || true
-    /usr/local/sbin/rmnetctl add "$PARENT_IF" rmnet_ims1 11 1 2>/dev/null || true
-    for ifc in rmnet_data0 rmnet_data1 rmnet_ims0 rmnet_ims1; do
-      if [[ -w "/proc/sys/net/ipv4/conf/$ifc/rp_filter" ]]; then
-        echo 0 > "/proc/sys/net/ipv4/conf/$ifc/rp_filter" 2>/dev/null || true
-      fi
-    done
-    # Distribute rmnet & MHI packet softirqs across Cortex-A55 efficiency cores (cpu0-3 = 0x0f)
-    for rq in /sys/class/net/"$PARENT_IF"/queues/rx-*/rps_cpus /sys/class/net/rmnet_data0/queues/rx-*/rps_cpus; do
-      if [[ -w "$rq" ]]; then
-        echo 0f > "$rq" 2>/dev/null || true
-      fi
-    done
-    ip link set rmnet_data0 mtu "$MTU" up 2>/dev/null || true
-    ip link set rmnet_data1 mtu "$MTU" up 2>/dev/null || true
-
-    ensure_primary_dds
-    echo "[modem] Putting SDX55M into ONLINE operating mode..."
-    for _ in $(seq 1 30); do
-      if /usr/local/sbin/sdx55-qmi -t 3000 online; then
-        break
-      fi
-      sleep 2
-    done
-    ensure_primary_dds
-
-    NET_ST=""
-    echo "[modem] Waiting up to 45s for cellular network registration..."
-    for step in $(seq 1 45); do
-      NET_ST="$(/usr/local/sbin/sdx55-qmi -t 2000 network 2>/dev/null || true)"
-      echo "[modem] network ($step/45): $NET_ST"
-      [[ "$NET_ST" == registered* ]] && break
-      if (( step % 10 == 0 )); then
-        /usr/local/sbin/sdx55-qmi -t 3000 online >/dev/null 2>&1 || true
-      fi
-      sleep 1
-    done
-
-    RESOLVED_APN="$(resolve_apn_for_plmn "$NET_ST")"
-    printf 'RESOLVED_APN="%s"\n' "$RESOLVED_APN" > "$RUN_DIR/resolved.env"
-    echo "[modem] Resolved carrier APN=$RESOLVED_APN; applying PCIe runtime PM policy ($PCIE_RUNTIME_PM)"
-    set_pcie_pm "$PCIE_RUNTIME_PM"
+    setup_sim_and_net
     ;;
 
   on-connect)
@@ -294,21 +322,13 @@ case "$ACTION" in
     fi
     ;;
 
-  bearer-loop|start)
-    RESOLVED_APN=""
-    # shellcheck source=/dev/null
-    [[ -f "$RUN_DIR/resolved.env" ]] && source "$RUN_DIR/resolved.env"
-    if [[ -z "$RESOLVED_APN" ]]; then
-      NET_ST="$(/usr/local/sbin/sdx55-qmi -t 2000 network 2>/dev/null || true)"
-      RESOLVED_APN="$(resolve_apn_for_plmn "$NET_ST")"
-    fi
-    while true; do
-      /usr/local/sbin/sdx55-qmi -t 10000 connect -a "$RESOLVED_APN" -e 4 -m "$MUX_ID" -H "/usr/local/sbin/munch-modem-ctl.sh on-connect" || true
-      echo "[modem] Data session ended; retrying in 5s..."
-      sleep 5
-      ensure_primary_dds
-      /usr/local/sbin/sdx55-qmi -t 3000 online >/dev/null 2>&1 || true
-    done
+  start)
+    setup_sim_and_net
+    run_bearer_loop
+    ;;
+
+  bearer-loop)
+    run_bearer_loop
     ;;
 
   stop)

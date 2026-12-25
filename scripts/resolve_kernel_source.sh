@@ -87,7 +87,9 @@ CFG="$LINUX_DIR/scripts/config"
   --module NFT_MASQ \
   --module NETFILTER_XT_TARGET_MASQUERADE \
   --module TUN \
+  --enable TCP_CONG_ADVANCED \
   --enable TCP_CONG_BBR \
+  --enable DEFAULT_BBR \
   --enable NET_SCH_FQ \
   --enable FTRACE \
   --enable FUNCTION_TRACER \
