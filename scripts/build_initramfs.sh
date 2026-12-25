@@ -137,27 +137,50 @@ if [ "$FORCE_RESCUE" -eq 0 ]; then
     ROOT_DEV="$(findfs LABEL=LINUX_ROOT 2>/dev/null || true)"
     if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
       echo "[init] Found rootfs partition: $ROOT_DEV"
-      if mount -o rw "$ROOT_DEV" /mnt/root && { [ -x /mnt/root/sbin/init ] || [ -L /mnt/root/sbin/init ]; }; then
-        EFI_DEV="$(findfs LABEL=MUNCHEFI 2>/dev/null || true)"
-        if [ -n "$EFI_DEV" ] && mount -t vfat -o rw "$EFI_DEV" /mnt/backing 2>/dev/null; then
-          INSTALLED_ANY=0
-          for pkg in /mnt/backing/[Aa][Uu][Tt][Oo][Ii][Nn][Ss][Tt]/*.[Tt][Gg][Zz] /mnt/backing/[Aa][Uu][Tt][Oo][Ii][Nn][Ss][Tt]/*.tar.gz; do
-            [ -f "$pkg" ] || continue
-            echo "[init] Auto-installing $(basename "$pkg") into rootfs..."
-            if tar -xzf "$pkg" -C /mnt/root; then
-              rm -f "$pkg"
-              INSTALLED_ANY=1
-            fi
-          done
-          if [ "$INSTALLED_ANY" -eq 1 ]; then
-            chroot /mnt/root /sbin/depmod -a 2>/dev/null || chroot /mnt/root /usr/sbin/depmod -a 2>/dev/null || true
+      if mount -o rw "$ROOT_DEV" /mnt/root; then
+        HEALED=0
+        for d in lib sbin bin; do
+          if [ -d "/mnt/root/$d" ] && [ ! -L "/mnt/root/$d" ] && [ -d "/mnt/root/usr/$d" ]; then
+            echo "[init] Healing broken usr-merge directory /$d -> symlink usr/$d..."
+            cp -a "/mnt/root/$d/." "/mnt/root/usr/$d/" 2>/dev/null || true
+            rm -rf "/mnt/root/$d"
+            ln -s "usr/$d" "/mnt/root/$d"
+            HEALED=1
           fi
+        done
+        if [ -x /mnt/root/sbin/init ] || [ -L /mnt/root/sbin/init ]; then
+          EFI_DEV="$(findfs LABEL=MUNCHEFI 2>/dev/null || true)"
+          INSTALLED_ANY=0
+          if [ -n "$EFI_DEV" ] && mount -t vfat -o rw "$EFI_DEV" /mnt/backing 2>/dev/null; then
+            for pkg in /mnt/backing/[Aa][Uu][Tt][Oo][Ii][Nn][Ss][Tt]/*.[Tt][Gg][Zz] /mnt/backing/[Aa][Uu][Tt][Oo][Ii][Nn][Ss][Tt]/*.tar.gz; do
+              [ -f "$pkg" ] || continue
+              echo "[init] Auto-installing $(basename "$pkg") into rootfs..."
+              if tar -xzf "$pkg" -C /mnt/root; then
+                rm -f "$pkg"
+                INSTALLED_ANY=1
+              fi
+            done
+            for d in lib sbin bin; do
+              if [ -d "/mnt/root/$d" ] && [ ! -L "/mnt/root/$d" ] && [ -d "/mnt/root/usr/$d" ]; then
+                cp -a "/mnt/root/$d/." "/mnt/root/usr/$d/" 2>/dev/null || true
+                rm -rf "/mnt/root/$d"
+                ln -s "usr/$d" "/mnt/root/$d"
+                HEALED=1
+              fi
+            done
+            sync
+            umount /mnt/backing 2>/dev/null || true
+          fi
+          KREL="$(uname -r)"
+          if [ "$INSTALLED_ANY" -eq 1 ] || [ "$HEALED" -eq 1 ] || [ ! -f "/mnt/root/usr/lib/modules/$KREL/modules.dep" ]; then
+            chroot /mnt/root /usr/sbin/depmod -a "$KREL" 2>/dev/null || chroot /mnt/root /sbin/depmod -a "$KREL" 2>/dev/null || true
+          fi
+          rm -f /mnt/root/tmp/kernel-modules-munch.tar.zst /mnt/root/tmp/munch-efi-super.img.zst /mnt/root/tmp/munch-efi-super.img 2>/dev/null || true
           sync
-          umount /mnt/backing 2>/dev/null || true
+          echo "[init] Switching root into $ROOT_DEV..."
+          umount -l /dev/pts /sys/kernel/config 2>/dev/null || true
+          exec switch_root /mnt/root /sbin/init
         fi
-        echo "[init] Switching root into $ROOT_DEV..."
-        umount -l /dev/pts /sys/kernel/config 2>/dev/null || true
-        exec switch_root /mnt/root /sbin/init
       fi
       umount /mnt/root 2>/dev/null || true
     fi

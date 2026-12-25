@@ -105,7 +105,7 @@ fastboot reboot
 2. **导入本机签名固件包**：
    ```bash
    scp munch-local-firmware-ready.tar.gz linux@172.16.42.1:/tmp/
-   ssh linux@172.16.42.1 "sudo tar -xzf /tmp/munch-local-firmware-ready.tar.gz -C / && sudo depmod -a && sudo reboot"
+   ssh linux@172.16.42.1 "sudo tar --keep-directory-symlink -xzf /tmp/munch-local-firmware-ready.tar.gz -C / && sudo depmod -a && sudo reboot"
    ```
 3. **连接 Wi-Fi、启用 5G 及按需放行局域网防火墙**：
    ```bash

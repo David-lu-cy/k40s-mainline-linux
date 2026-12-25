@@ -49,11 +49,19 @@ if command -v wlr-randr >/dev/null 2>&1; then
           wlr-randr --output "$OUT" --transform "$TR" 2>/dev/null || true
           LAST_FLIP="$FL"
         fi
-        if [ "${WL:-1}" = "1" ] && command -v wlopm >/dev/null 2>&1 && [ -n "${AW:-}" ] && [ "$AW" != "$LAST_AWAKE" ]; then
+        if [ "${WL:-1}" = "1" ] && [ -n "${OUT:-}" ] && [ -n "${AW:-}" ] && [ "$AW" != "$LAST_AWAKE" ]; then
+          TR="90"
+          [ "${LAST_FLIP:-0}" = "1" ] && TR="270"
           if [ "$AW" = "0" ]; then
-            wlopm --off "*" 2>/dev/null || true
+            wlopm --off "*" 2>/dev/null || wlr-randr --output "$OUT" --off 2>/dev/null || true
           else
-            wlopm --on "*" 2>/dev/null || true
+            if ! wlopm --on "*" 2>/dev/null; then
+              if [ -n "${MODE60:-}" ]; then
+                wlr-randr --output "$OUT" --on --mode "$MODE60" --transform "$TR" 2>/dev/null || wlr-randr --output "$OUT" --on --transform "$TR" 2>/dev/null || true
+              else
+                wlr-randr --output "$OUT" --on --transform "$TR" 2>/dev/null || true
+              fi
+            fi
           fi
           LAST_AWAKE="$AW"
         fi

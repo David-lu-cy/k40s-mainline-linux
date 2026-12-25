@@ -131,8 +131,10 @@ jobs:
             INSTALL_MOD_STRIP=1 \
             modules_install
           rm -f build/modules/lib/modules/*/build build/modules/lib/modules/*/source
+          mkdir -p build/modules/usr
+          mv build/modules/lib build/modules/usr/lib
 
-          tar -C build/modules -I 'zstd -T0 -10' -cf build/out/kernel-modules-munch.tar.zst lib
+          tar -C build/modules -I 'zstd -T0 -10' -cf build/out/kernel-modules-munch.tar.zst usr
           ccache -s
 
       - name: Build Initramfs, 12GB EDK2 UEFI boot.img, and 4K-FAT32 GRUB super image

@@ -97,6 +97,9 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
             rc = pack_local_firmware.main([str(in_tar), str(out_tar)])
             self.assertEqual(rc, 0)
             self.assertTrue(out_tar.is_file())
+            with tarfile.open(out_tar, "r:gz") as tf:
+                names = tf.getnames()
+                self.assertTrue(all(n.startswith("usr/lib/firmware/") for n in names))
 
     def test_dashboard_auth_dom_safety_and_single_thread_cache(self) -> None:
         self.assertNotIn("innerHTML", DASH.HTML_PAGE)

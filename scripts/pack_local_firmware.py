@@ -141,7 +141,8 @@ def build_firmware_overlay(
         return [(k, v) for k, v in files_by_rel.items() if Path(k).name == name or k.endswith("/" + name)]
 
     out_entries: dict[str, bytes] = {}
-    munch_fw = "lib/firmware/qcom/sm8250/xiaomi/munch"
+    # Use usr/lib/firmware paths so extracting with GNU tar -C / preserves Debian 13 /lib -> usr/lib usr-merge
+    munch_fw = "usr/lib/firmware/qcom/sm8250/xiaomi/munch"
 
     # 1. Squash ADSP, CDSP, SLPI, Venus (.mdt + .bXX -> .mbn)
     for subsys in ("adsp", "cdsp", "slpi", "venus"):
@@ -175,19 +176,19 @@ def build_firmware_overlay(
         if bn.startswith("a650_zap."):
             out_entries[f"{munch_fw}/{bn}"] = v
         elif bn in ("a650_sqe.fw", "a650_gmu.bin"):
-            out_entries[f"lib/firmware/{bn}"] = v
-            out_entries[f"lib/firmware/qcom/{bn}"] = v
+            out_entries[f"usr/lib/firmware/{bn}"] = v
+            out_entries[f"usr/lib/firmware/qcom/{bn}"] = v
 
     # 4. NXP TFA9874 stereo amplifier container & calibration
     for _, v in find_dir_prefix("tfa98xx.cnt"):
         out_entries[f"{munch_fw}/tfa98xx.cnt"] = v
-        out_entries["lib/firmware/tfa98xx.cnt"] = v
+        out_entries["usr/lib/firmware/tfa98xx.cnt"] = v
 
     # 5. QCA6390 Wi-Fi 6 M3 & board calibration files
     for k, v in files_by_rel.items():
         if "qca6390/" in k.lower():
             bn = Path(k).name
-            out_entries[f"lib/firmware/ath11k/QCA6390/hw2.0/{bn}"] = v
+            out_entries[f"usr/lib/firmware/ath11k/QCA6390/hw2.0/{bn}"] = v
 
     # 6. Synthesize speakers.bin from Tutu ACDB if available locally
     acdb_dir = acdb_override if acdb_override is not None else (backup_tar.parent.parent / "acdbdata" / "Tutu")
@@ -242,17 +243,17 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Packed {len(summary)} firmware files into {dst} ({dst.stat().st_size:,} bytes)")
     for req in (
-        "lib/firmware/qcom/sm8250/xiaomi/munch/adsp.mbn",
-        "lib/firmware/qcom/sm8250/xiaomi/munch/venus.mbn",
-        "lib/firmware/qcom/sm8250/xiaomi/munch/a650_zap.mdt",
-        "lib/firmware/qcom/sm8250/xiaomi/munch/tfa98xx.cnt",
+        "usr/lib/firmware/qcom/sm8250/xiaomi/munch/adsp.mbn",
+        "usr/lib/firmware/qcom/sm8250/xiaomi/munch/venus.mbn",
+        "usr/lib/firmware/qcom/sm8250/xiaomi/munch/a650_zap.mdt",
+        "usr/lib/firmware/qcom/sm8250/xiaomi/munch/tfa98xx.cnt",
     ):
         if req not in summary:
             raise RuntimeError(f"Missing required firmware output in archive: {req}")
         print(f"  OK {req} ({summary[req]:,} B)")
 
     # SLPI remoteproc is disabled in mainline DTB (status = "fail"), so slpi.mbn is optional
-    slpi_key = "lib/firmware/qcom/sm8250/xiaomi/munch/slpi.mbn"
+    slpi_key = "usr/lib/firmware/qcom/sm8250/xiaomi/munch/slpi.mbn"
     if slpi_key in summary:
         print(f"  OK {slpi_key} ({summary[slpi_key]:,} B, optional - SLPI disabled in DTB)")
     else:

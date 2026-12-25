@@ -189,12 +189,19 @@ assemble_sparse_ext4() {
     sudo cp -a "$src_tree_or_tar/." "$MNT/"
   fi
 
-  if [[ -d "$modules_dir/lib/modules" ]]; then
+  local mod_src=""
+  if [[ -d "$modules_dir/usr/lib/modules" ]]; then
+    mod_src="$modules_dir/usr/lib/modules"
+  elif [[ -d "$modules_dir/lib/modules" ]]; then
+    mod_src="$modules_dir/lib/modules"
+  fi
+  if [[ -n "$mod_src" ]]; then
     echo "==> Installing kernel modules & running depmod..."
-    sudo mkdir -p "$MNT/lib/modules"
-    sudo cp -a "$modules_dir"/lib/modules/. "$MNT/lib/modules/"
-    for kver_dir in "$MNT"/lib/modules/*; do
+    sudo mkdir -p "$MNT/usr/lib/modules"
+    sudo cp -a "$mod_src"/. "$MNT/usr/lib/modules/"
+    for kver_dir in "$MNT"/usr/lib/modules/*; do
       [[ -d "$kver_dir" ]] || continue
+      local kver
       kver="$(basename "$kver_dir")"
       sudo chroot "$MNT" /sbin/depmod -a "$kver"
     done
@@ -262,12 +269,16 @@ case "$STAGE_MODE" in
     MNT="$(mktemp -d)"
     sudo mount -o loop "$RAW_IMG" "$MNT"
     populate_base_tree "$MNT" "$MODEM_BINS_DIR" "$UI_MODE"
-    if [[ -d "$MODULES_DIR/lib/modules" ]]; then
-      sudo cp -a "$MODULES_DIR"/lib/modules/. "$MNT/lib/modules/"
-      for kver_dir in "$MNT"/lib/modules/*; do
-        [[ -d "$kver_dir" ]] && sudo chroot "$MNT" /sbin/depmod -a "$(basename "$kver_dir")"
-      done
+    if [[ -d "$MODULES_DIR/usr/lib/modules" ]]; then
+      sudo cp -a "$MODULES_DIR"/usr/lib/modules/. "$MNT/usr/lib/modules/"
+    elif [[ -d "$MODULES_DIR/lib/modules" ]]; then
+      sudo cp -a "$MODULES_DIR"/lib/modules/. "$MNT/usr/lib/modules/"
     fi
+    for kver_dir in "$MNT"/usr/lib/modules/*; do
+      if [[ -d "$kver_dir" ]]; then
+        sudo chroot "$MNT" /sbin/depmod -a "$(basename "$kver_dir")"
+      fi
+    done
     sudo sync
     sudo umount "$MNT"
     rmdir "$MNT"
