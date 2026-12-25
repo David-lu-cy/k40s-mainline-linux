@@ -87,11 +87,10 @@ def build_speakers_bin(speaker_acdb: bytes, global_acdb: bytes) -> bytes:
         raise ValueError(f"No AFE topology for device {dev}")
 
     def afe_params(chunks: dict[str, bytes], dev: int, module: int) -> bytes:
-        for d, _, ids, items in table(chunks, "AFEILUT0", 4):
-            if d == dev:
-                break
-        else:
+        hit = next(((i, it) for d, _, i, it in table(chunks, "AFEILUT0", 4) if d == dev), None)
+        if hit is None:
             raise ValueError(f"No AFE calibration for device {dev}")
+        ids, items = hit
         (cnt,) = struct.unpack_from("<I", chunks["AFEICDFT"], ids)
         out = bytearray()
         for i in range(cnt):
