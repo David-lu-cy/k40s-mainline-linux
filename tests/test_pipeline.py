@@ -330,6 +330,7 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
             "CIFS",
             "NFS_FS",
             "NFS_V4",
+            "VLAN_8021Q",
             "WIREGUARD",
             "NF_TABLES_NETDEV",
             "NFT_FWD_NETDEV",

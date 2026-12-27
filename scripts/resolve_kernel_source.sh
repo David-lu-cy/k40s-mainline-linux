@@ -150,6 +150,7 @@ CFG="$LINUX_DIR/scripts/config"
   --enable NET_CORE \
   --enable TUN \
   --module VETH \
+  --module VLAN_8021Q \
   --module BRIDGE \
   --enable BRIDGE_IGMP_SNOOPING \
   --enable BRIDGE_VLAN_FILTERING \
@@ -265,7 +266,7 @@ CFG="$LINUX_DIR/scripts/config"
   --module IP6_NF_TARGET_REJECT \
   --module IP_VS \
   --enable IP_VS_IPV6 \
-  --module IP_VS_NFCT \
+  --enable IP_VS_NFCT \
   --enable IP_VS_PROTO_TCP \
   --enable IP_VS_PROTO_UDP \
   --module IP_VS_RR \
