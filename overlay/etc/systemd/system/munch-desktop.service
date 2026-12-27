@@ -13,6 +13,8 @@ WorkingDirectory=/home/linux
 EnvironmentFile=-/etc/default/munch-desktop
 RuntimeDirectory=munch-desktop
 RuntimeDirectoryMode=0700
+StateDirectory=munch-desktop
+StateDirectoryMode=0750
 Environment=HOME=/home/linux
 Environment=USER=linux
 Environment=XDG_RUNTIME_DIR=/run/munch-desktop

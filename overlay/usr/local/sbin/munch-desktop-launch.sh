@@ -7,14 +7,8 @@ RSA_KEY="$ETC_DIR/rsa_key.pem"
 TLS_KEY="$ETC_DIR/tls_key.pem"
 TLS_CERT="$ETC_DIR/tls_cert.pem"
 
-set_headless_mode() {
-  target_mode="$1"
-  command -v wlr-randr >/dev/null 2>&1 || return 0
-  out="$(wlr-randr 2>/dev/null | awk '/^(HEADLESS|NOOP)-/{print $1; exit}')"
-  [ -n "$out" ] || return 0
-  wlr-randr --output "$out" --custom-mode "$target_mode" 2>/dev/null || \
-    wlr-randr --output "$out" --custom-mode "${target_mode%@*}" 2>/dev/null || true
-}
+CTL=/usr/local/bin/munch-desktop-ctl
+umask 077
 
 case "${1:-}" in
   --init)
@@ -49,16 +43,28 @@ case "${1:-}" in
     ;;
 
   --set-mode)
-    set_headless_mode "${2:-1920x1080@60Hz}"
-    exit 0
+    exec "$CTL" mode "${2:-1920x1080@60Hz}"
     ;;
 
   --session)
-    set_headless_mode "${MUNCH_DESKTOP_MODE:-1920x1080@60Hz}"
+    : "${MUNCH_WAYVNC_CFG:?Missing MUNCH_WAYVNC_CFG}"
+    : "${XDG_RUNTIME_DIR:?Missing XDG_RUNTIME_DIR}"
+    # Avoid duplicate panels and VNC servers if autostart is run again.
+    exec 9>"$XDG_RUNTIME_DIR/session.lock"
+    flock -n 9 || exit 0
+    printf '%s\n' "$WAYLAND_DISPLAY" > "$XDG_RUNTIME_DIR/display"
+    printf '%s\n' "$MUNCH_DESKTOP_MODE" > "$XDG_RUNTIME_DIR/default-mode"
+    # Apply /var/lib/munch-desktop/mode or the environment default.
+    "$CTL" mode --apply || echo "Could not apply desktop mode" >&2
     if command -v waybar >/dev/null 2>&1; then
-      waybar >/dev/null 2>&1 &
+      if [ -r "$HOME/.config/waybar/config.jsonc" ] || [ -r "$HOME/.config/waybar/config" ]; then
+        waybar 9>&- &
+      else
+        waybar -c /etc/munch-desktop/waybar/config.jsonc \
+          -s /etc/munch-desktop/waybar/style.css 9>&- &
+      fi
     fi
-    exec wayvnc -C "${MUNCH_WAYVNC_CFG:?Missing MUNCH_WAYVNC_CFG}" -S "${XDG_RUNTIME_DIR:-/run/munch-desktop}/wayvnc-ctl.sock"
+    exec wayvnc -C "$MUNCH_WAYVNC_CFG" -S "$XDG_RUNTIME_DIR/wayvnc-ctl.sock"
     ;;
 esac
 
@@ -92,9 +98,9 @@ if [ "$AUTH" = "0" ] && [ "$ADDR" != "127.0.0.1" ] && [ "$ADDR" != "::1" ] && [ 
   ADDR="127.0.0.1"
 fi
 
+export MUNCH_DESKTOP_SESSION_MANAGED=1
 export MUNCH_WAYVNC_CFG="$XDG_RUNTIME_DIR/wayvnc.conf"
 (
-  umask 077
   if [ "$AUTH" = "0" ]; then
     printf 'address=%s\nport=%s\nenable_auth=false\n' "$ADDR" "$PORT" > "$MUNCH_WAYVNC_CFG"
   else
@@ -117,11 +123,24 @@ EOF
 LABWC_CFG_DIR="$ETC_DIR/labwc"
 if [ -d "$HOME" ] && [ -w "$HOME" ]; then
   USER_LABWC_DIR="$HOME/.config/labwc"
-  mkdir -p "$USER_LABWC_DIR"
-  for f in menu.xml rc.xml; do
-    if [ -r "$ETC_DIR/labwc/$f" ] && [ ! -e "$USER_LABWC_DIR/$f" ]; then
-      cp "$ETC_DIR/labwc/$f" "$USER_LABWC_DIR/$f"
+  defaults="$USER_LABWC_DIR/.munch-defaults"
+  mkdir -p "$defaults"
+  for f in menu.xml rc.xml autostart; do
+    src="$ETC_DIR/labwc/$f"
+    dest="$USER_LABWC_DIR/$f"
+    [ -r "$src" ] || continue
+    [ ! -L "$dest" ] || continue
+    if [ -f "$dest" ] && ! cmp -s "$dest" "$src" && ! cmp -s "$dest" "$defaults/$f"; then
+      # First upgrade from the original K40S image, before defaults were tracked.
+      case "$f:$(sha256sum < "$dest" | cut -d' ' -f1)" in
+        menu.xml:158ded09207b12f5dafc3a485173bcc43ef0598ec6a8f33814471b771e5005b2|\
+        rc.xml:3b1eda555fd7b3c30f7917823b3e1ba947e2b7dcd08a299abf7ed7b9fd20ed8b) ;;
+        *) continue ;;
+      esac
     fi
+    cp "$src" "$dest"
+    [ "$f" != autostart ] || chmod 0755 "$dest"
+    cp "$src" "$defaults/$f"
   done
   LABWC_CFG_DIR="$USER_LABWC_DIR"
 fi

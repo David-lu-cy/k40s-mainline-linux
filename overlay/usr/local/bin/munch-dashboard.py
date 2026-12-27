@@ -13,11 +13,16 @@ import select
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "munch"))
+import munch_power as power  # noqa: E402
+
+CHARGE_GUARD_JSON = Path("/run/munch-power/charge_guard.json")
 PORT = int(os.environ.get("MUNCH_DASH_PORT", "8090"))
 BIND_HOST = os.environ.get("MUNCH_DASH_BIND", "::")
 WLOPM_ENABLED = os.environ.get("MUNCH_WLOPM", "1") != "0"
@@ -660,50 +665,50 @@ class MetricsCollector:
         return net_summary, self._build_net_details(cur, modem_summary)
 
     @staticmethod
-    def _battery() -> dict:
-        cap, status, temp_c = 0, "Unknown", 0.0
-        volt_v: float | None = None
-        curr_a: float | None = None
-        watts: float | None = None
-        for psy in Path("/sys/class/power_supply").glob("*"):
-            t = (psy / "type").read_text().strip() if (psy / "type").exists() else ""
-            if t == "Battery":
-                try:
-                    cap = int((psy / "capacity").read_text().strip())
-                except Exception:
-                    pass
-                try:
-                    status = (psy / "status").read_text().strip()
-                except Exception:
-                    pass
-                try:
-                    temp_c = round(int((psy / "temp").read_text().strip()) / 10.0, 1)
-                except Exception:
-                    pass
-                try:
-                    volt_v = round(int((psy / "voltage_now").read_text().strip()) / 1_000_000.0, 2)
-                except Exception:
-                    pass
-                try:
-                    curr_a = round(int((psy / "current_now").read_text().strip()) / 1_000_000.0, 2)
-                except Exception:
-                    pass
-                try:
-                    watts = round(int((psy / "power_now").read_text().strip()) / 1_000_000.0, 2)
-                except Exception:
-                    pass
-                if watts is None and volt_v is not None and curr_a is not None:
-                    mag = round(abs(volt_v * curr_a), 2)
-                    watts = -mag if status.lower() == "discharging" else mag
-                break
-        res: dict[str, object] = {"pct": cap, "status": status, "temp_c": temp_c}
-        if watts is not None:
-            res["watts"] = watts
-        if volt_v is not None:
-            res["volt_v"] = volt_v
-        if curr_a is not None:
-            res["curr_a"] = curr_a
-        return res
+    def _battery(sysfs_root: Path = power.POWER_SUPPLY, json_path: Path | None = None) -> dict:
+        gauge = power.find_gauge(sysfs_root)
+        bat = {"pct": 0, "status": "Unknown", "temp_c": 0.0,
+               "cycle_count": None, "health_pct": None, "limit_pct": 60, "resume_pct": 45}
+        if gauge is not None:
+            bat["pct"] = power.read_int(gauge / "capacity") or 0
+            bat["status"] = power.read_text(gauge / "status") or "Unknown"
+            bat["temp_c"] = (power.read_int(gauge / "temp") or 0) / 10.0
+            for field, node in (("volt_v", "voltage_now"), ("curr_a", "current_now"), ("watts", "power_now")):
+                value = power.read_int(gauge / node)
+                if value is not None:
+                    bat[field] = round(value / 1_000_000.0, 2)
+            if "watts" not in bat and "volt_v" in bat and "curr_a" in bat:
+                mag = round(abs(bat["volt_v"] * bat["curr_a"]), 2)
+                bat["watts"] = -mag if bat["status"].lower() == "discharging" else mag
+
+        try:
+            guard = json.loads((json_path or CHARGE_GUARD_JSON).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            guard = {}
+        if not isinstance(guard, dict) or guard.get("enabled") is False:
+            guard = {}
+
+        bat["bypass_active"] = guard.get("bypass_active") is True
+        if bat["bypass_active"]:
+            bat["mode"] = "bypass"
+        elif guard.get("mode") in ("charging", "discharging"):
+            bat["mode"] = guard["mode"]
+        else:
+            bat["mode"] = "discharging" if bat["status"].lower() == "discharging" else "charging"
+        for key, field in (("stop_pct", "limit_pct"), ("resume_pct", "resume_pct")):
+            value = guard.get(key)
+            if type(value) is int and 0 <= value <= 100:
+                bat[field] = value
+        if type(guard.get("cycle_count")) is int:
+            bat["cycle_count"] = guard["cycle_count"]
+        elif gauge is not None:
+            bat["cycle_count"] = power.read_int(gauge / "cycle_count")
+        health = guard.get("health_pct")
+        if type(health) in (float, int) and 0 <= health <= 100:
+            bat["health_pct"] = float(health)
+        elif gauge is not None:
+            bat["health_pct"] = power.health_pct(gauge)
+        return bat
 
     @staticmethod
     def _docker() -> list[dict]:
@@ -1060,6 +1065,8 @@ def _self_test() -> None:
                     with urllib.request.urlopen(f"{base}/api/stats", timeout=3) as r:
                         d = json.loads(r.read().decode("utf-8"))
                         assert len(d["sms"]) == 1
+                        assert d["bat"]["mode"] in ("bypass", "charging", "discharging")
+                        assert isinstance(d["bat"]["bypass_active"], bool)
                 assert collector.prev_cpu == saved_cpu and collector.prev_net == saved_net
 
                 # 2. Cross-origin / untrusted request hides SMS

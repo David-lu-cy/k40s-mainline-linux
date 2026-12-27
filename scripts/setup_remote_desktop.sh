@@ -80,6 +80,8 @@ if [[ -n "$REMOTE_TARGET" ]]; then
     scripts/setup_remote_desktop.sh \
     overlay/etc/systemd/system/munch-desktop.service \
     overlay/etc/munch-desktop \
+    overlay/usr/local/bin/munch-desktop-ctl \
+    overlay/usr/local/sbin/munch-desktop-bar.py \
     overlay/usr/local/sbin/munch-desktop-launch.sh \
     | ssh "$REMOTE_TARGET" "$REMOTE_CMD"
   exit 0
@@ -106,13 +108,18 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
   labwc wayvnc foot waybar fuzzel wl-clipboard dbus-daemon openssl \
+  python3 iproute2 openssh-client util-linux diffutils btop \
   wlr-randr fonts-noto-cjk xdg-utils libgl1-mesa-dri libegl-mesa0
 
 if [[ -d "$REPO_ROOT/overlay/etc/munch-desktop" ]]; then
   echo "==> Installing service unit, launcher, and labwc config from repository overlay..."
   install -D -m 0644 "$REPO_ROOT/overlay/etc/systemd/system/munch-desktop.service" /etc/systemd/system/munch-desktop.service
   install -D -m 0755 "$REPO_ROOT/overlay/usr/local/sbin/munch-desktop-launch.sh" /usr/local/sbin/munch-desktop-launch.sh
-  install -d -m 0750 -o root -g "$DESKTOP_GROUP" /etc/munch-desktop/labwc
+  install -D -m 0755 "$REPO_ROOT/overlay/usr/local/bin/munch-desktop-ctl" /usr/local/bin/munch-desktop-ctl
+  install -D -m 0755 "$REPO_ROOT/overlay/usr/local/sbin/munch-desktop-bar.py" /usr/local/sbin/munch-desktop-bar.py
+  install -d -m 0750 -o root -g "$DESKTOP_GROUP" /etc/munch-desktop/{labwc,waybar}
+  install -m 0644 "$REPO_ROOT/overlay/etc/munch-desktop/waybar/"{config.jsonc,style.css} /etc/munch-desktop/waybar/
+  install -m 0755 "$REPO_ROOT/overlay/etc/munch-desktop/labwc/autostart" /etc/munch-desktop/labwc/autostart
   install -m 0644 "$REPO_ROOT/overlay/etc/munch-desktop/labwc/menu.xml" /etc/munch-desktop/labwc/menu.xml
   install -m 0644 "$REPO_ROOT/overlay/etc/munch-desktop/labwc/rc.xml" /etc/munch-desktop/labwc/rc.xml
 elif [[ ! -x /usr/local/sbin/munch-desktop-launch.sh ]]; then

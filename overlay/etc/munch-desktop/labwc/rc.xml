@@ -30,4 +30,7 @@
       <action name="Execute" command="fuzzel" />
     </keybind>
   </keyboard>
+  <mouse>
+    <default />
+  </mouse>
 </labwc_config>

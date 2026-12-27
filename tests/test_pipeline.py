@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import re
 import struct
 import sys
@@ -20,6 +21,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -35,9 +37,266 @@ def _load_module(name: str, path: Path):
     return mod
 
 
+GUARD = _load_module("munch_charge_guard", ROOT / "overlay/usr/local/sbin/munch-charge-guard.py")
 DASH = _load_module("munch_dashboard", ROOT / "overlay" / "usr" / "local" / "bin" / "munch-dashboard.py")
 MODEM = _load_module("munch_modem_daemon", ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-modem-daemon.py")
 TFTP = _load_module("tqftpserv_v3", ROOT / "overlay" / "usr" / "local" / "sbin" / "tqftpserv-v3")
+
+
+class ChargeGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "power_supply"
+        self.gauge = self.root / "bq27z561-0"
+        self.gauge.mkdir(parents=True)
+        self.status = self.root / "pm8150b-charger/status"
+        self.status.parent.mkdir()
+        self.status.write_bytes(b"Charging\n")
+        self.snapshot = Path(tmp.name) / "run/munch-power/charge_guard.json"
+        self.guard = GUARD.ChargeGuard(self.root, self.snapshot)
+        self.measure(50, 350)
+
+    def measure(self, pct: int, temp: int) -> None:
+        (self.gauge / "capacity").write_bytes(str(pct).encode())
+        (self.gauge / "temp").write_bytes(str(temp).encode())
+
+    def test_thresholds_reassert_and_usb_untouched(self) -> None:
+        suspend = self.status.parent / "input_suspend"
+        suspend.write_bytes(b"0\n")
+        self.assertEqual(self.guard.poll()["mode"], "charging")
+        self.assertEqual(self.status.read_bytes(), b"Charging\n")
+        self.measure(60, 350)
+        self.assertTrue(self.guard.poll()["bypass_active"])
+        self.assertEqual(self.status.read_bytes(), b"Not charging")
+        self.measure(59, 350)
+        # Verify a new write even when the reported state already matches.
+        self.status.write_bytes(b"Not charging\n")
+        self.guard.poll()
+        self.assertEqual(self.status.read_bytes(), b"Not charging")
+        self.measure(46, 350)
+        self.status.write_bytes(b"Charging")
+        self.assertEqual(self.guard.poll()["mode"], "bypass")
+        self.assertEqual(self.status.read_bytes(), b"Not charging")
+        self.measure(45, 391)
+        self.assertTrue(self.guard.poll()["bypass_active"])
+        self.measure(45, 390)
+        self.assertFalse(self.guard.poll()["bypass_active"])
+        self.assertEqual(self.status.read_bytes(), b"Charging")
+        self.assertEqual(suspend.read_bytes(), b"0\n")
+
+    def test_cold_start_and_thermal_stop(self) -> None:
+        self.status.write_bytes(b"Not charging\n")
+        self.assertEqual(self.guard.poll()["mode"], "bypass")
+        self.measure(20, 390)
+        self.assertEqual(self.guard.poll()["mode"], "charging")
+        self.measure(20, 419)
+        self.assertEqual(self.guard.poll()["mode"], "charging")
+        self.measure(20, 420)
+        self.assertEqual(self.guard.poll()["mode"], "bypass")
+        (self.gauge / "temp").write_bytes(b"unavailable")
+        self.status.write_bytes(b"Charging")
+        self.guard.poll()
+        self.assertEqual(self.status.read_bytes(), b"Not charging")
+        self.measure(20, 389)
+        self.assertEqual(self.guard.poll()["mode"], "charging")
+
+    def test_snapshot_and_dashboard_prefer_gauge(self) -> None:
+        other = self.root / "battery"
+        other.mkdir()
+        (other / "type").write_bytes(b"Battery")
+        (other / "capacity").write_bytes(b"10")
+        self.measure(65, 357)
+        for node, value in {
+            "cycle_count": 123, "charge_full": 3210000, "charge_full_design": 4500000,
+            "voltage_now": 4000000, "current_now": -500000, "status": "Not charging",
+        }.items():
+            (self.gauge / node).write_bytes(str(value).encode())
+        guard = GUARD.ChargeGuard(self.root, self.snapshot, stop_pct=65, resume_pct=40)
+        with mock.patch.object(GUARD.time, "time", return_value=1234567890):
+            guard.poll()
+        self.assertEqual(json.loads(self.snapshot.read_bytes()), {
+            "enabled": True, "bypass_active": True, "mode": "bypass", "stop_pct": 65,
+            "resume_pct": 40, "cycle_count": 123, "health_pct": 71.3, "updated_ts": 1234567890,
+        })
+        if os.name == "posix":
+            self.assertEqual(self.snapshot.stat().st_mode & 0o777, 0o644)
+        (self.gauge / "cycle_count").unlink()
+        (self.gauge / "charge_full").unlink()
+        with mock.patch.object(DASH, "CHARGE_GUARD_JSON", self.snapshot):
+            self.assertEqual(DASH.MetricsCollector._battery(self.root), {
+                "pct": 65, "temp_c": 35.7, "status": "Not charging", "watts": 2.0,
+                "volt_v": 4.0, "curr_a": -0.5, "bypass_active": True, "mode": "bypass",
+                "limit_pct": 65, "resume_pct": 40, "cycle_count": 123, "health_pct": 71.3,
+            })
+
+    def test_fallback_gauge_discharging_and_missing_fields(self) -> None:
+        self.gauge = self.gauge.rename(self.root / "alternate")
+        (self.gauge / "type").write_bytes(b"Battery\n")
+        (self.gauge / "status").write_bytes(b"Discharging")
+        (self.gauge / "cycle_count").write_bytes(b"bad")
+        (self.gauge / "power_now").write_bytes(b"-1250000")
+        (self.gauge / "charge_full").write_bytes(b"110")
+        (self.gauge / "charge_full_design").write_bytes(b"0")
+        state = self.guard.poll()
+        self.assertEqual(state["mode"], "discharging")
+        self.assertFalse(state["bypass_active"])
+        self.assertIsNone(state["cycle_count"])
+        self.assertIsNone(state["health_pct"])
+        (self.gauge / "charge_full_design").write_bytes(b"100")
+        self.assertEqual(self.guard.poll()["health_pct"], 100.0)
+        self.snapshot.write_bytes(b"{broken")
+        bat = DASH.MetricsCollector._battery(self.root, self.snapshot)
+        self.assertEqual((bat["pct"], bat["mode"], bat["watts"]), (50, "discharging", -1.25))
+        self.assertEqual((bat["limit_pct"], bat["resume_pct"]), (60, 45))
+        self.assertFalse(bat["bypass_active"])
+        self.assertIsNone(bat["cycle_count"])
+        self.assertEqual(bat["health_pct"], 100.0)
+        (self.gauge / "status").write_bytes(b"Charging")
+        (self.status.parent / "online").write_bytes(b"0")
+        self.assertEqual(self.guard.poll()["mode"], "discharging")
+
+    def test_reassert_during_gauge_loss(self) -> None:
+        self.measure(60, 300)
+        self.guard.poll()
+        self.gauge.rename(self.root / "offline")
+        self.status.write_bytes(b"Charging")
+        with self.assertRaises(FileNotFoundError):
+            self.guard.poll()
+        self.assertEqual(self.status.read_bytes(), b"Not charging")
+
+    def test_failed_write_preserves_snapshot(self) -> None:
+        self.guard.poll()
+        old = self.snapshot.read_bytes()
+        self.measure(60, 380)
+        with mock.patch.object(GUARD.os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            self.guard.poll()
+        self.assertEqual(self.snapshot.read_bytes(), old)
+        self.assertEqual(list(self.snapshot.parent.iterdir()), [self.snapshot])
+        self.status.unlink()
+        with self.assertRaises(OSError):
+            self.guard.poll()
+        self.assertEqual(self.snapshot.read_bytes(), old)
+
+    def test_service_config_once_and_loop(self) -> None:
+        etc = ROOT / "overlay/etc"
+        cfg = etc / "default/munch-charge-guard"
+        self.assertNotIn(b"\r", cfg.read_bytes())
+        self.assertEqual(MODEM.parse_kv_config(cfg), {
+            "CHARGE_STOP_PCT": "60", "CHARGE_RESUME_PCT": "45",
+            "CHARGE_MAX_TEMP_C": "42.0", "CHARGE_POLL_SEC": "30",
+        })
+        service = (etc / "systemd/system/munch-charge-guard.service").read_text(encoding="utf-8")
+        for line in (
+            "EnvironmentFile=-/etc/default/munch-charge-guard", "RuntimeDirectory=munch-power",
+            "RuntimeDirectoryMode=0755", "Restart=always", "RestartSec=5", "WantedBy=multi-user.target",
+            "ExecStart=/usr/bin/python3 /usr/local/sbin/munch-charge-guard.py",
+        ):
+            self.assertIn(line, service.splitlines())
+        build = (ROOT / "scripts/build_rootfs.sh").read_text(encoding="utf-8").replace("\\\n", "")
+        self.assertRegex(build, r"systemctl enable [^\n]*munch-charge-guard\.service")
+        argv = ["guard", "--sysfs-root", str(self.root), "--json-path", str(self.snapshot)]
+        env = dict(CHARGE_STOP_PCT="55", CHARGE_RESUME_PCT="44", CHARGE_MAX_TEMP_C="35", CHARGE_POLL_SEC="7")
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", argv + ["--once"]):
+            self.assertEqual(GUARD.main(), 0)
+            state = json.loads(self.snapshot.read_bytes())
+            self.assertEqual((state["stop_pct"], state["resume_pct"], state["mode"]), (55, 44, "bypass"))
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", argv):
+            with mock.patch.object(GUARD.time, "sleep", side_effect=KeyboardInterrupt) as sleep:
+                with self.assertRaises(KeyboardInterrupt):
+                    GUARD.main()
+                sleep.assert_called_once_with(7)
+
+
+class WebhookTests(unittest.TestCase):
+    entry = {"from": "+86123456789", "text": "验证码 864321", "time": "2026-12-28 12:34:56"}
+    url = "https://example.invalid/message?token=private-key"
+
+    def test_payloads_auto_and_manual(self) -> None:
+        title = "K40S 5G 短信 (+86123456789)"
+        bark = {"title": title, "body": "验证码 864321", "group": "K40S-SMS"}
+        gotify = {"title": title, "message": "验证码 864321", "priority": 8}
+        text = "K40S 5G 短信\nFrom: +86123456789\nTime: 2026-12-28 12:34:56\n验证码 864321"
+        tg = "https://api.telegram.org/botsecret/sendMessage"
+        generic = "https://example.invalid/hook"
+        for url, expected in (
+            (generic, self.entry), ("https://api.day.app/secret", bark),
+            ("https://example.invalid/bark/key", bark), (self.url, gotify),
+            (tg, {"text": text}), (tg + "?foo=1&chat_id=%40room", {"text": text, "chat_id": "@room"}),
+        ):
+            for fmt in ("auto", ""):
+                with self.subTest(url=url, fmt=fmt):
+                    self.assertEqual(MODEM.build_webhook_payload(url, self.entry, fmt), expected)
+        for fmt, expected in (("bark", bark), ("generic", self.entry), ("gotify", gotify)):
+            self.assertEqual(MODEM.build_webhook_payload(tg, self.entry, fmt), expected)
+        self.assertEqual(MODEM.build_webhook_payload(generic, self.entry, "telegram", "-42"),
+                         {"text": text, "chat_id": "-42"})
+        self.assertEqual(MODEM.build_webhook_payload(tg + "?chat_id=12", self.entry, "auto", "-42")["chat_id"], "12")
+
+    def test_configuration_and_async_dispatch(self) -> None:
+        cfg = {"SMS_WEBHOOK_URL": self.url, "MUNCH_WEBHOOK_FORMAT": "bark", "MUNCH_WEBHOOK_CHAT_ID": "-12"}
+        with (mock.patch.object(MODEM, "parse_kv_config", return_value=cfg),
+              mock.patch.object(sys, "argv", ["modem"]), mock.patch.object(MODEM, "ModemDaemon") as daemon,
+              mock.patch.dict(os.environ, {}, clear=True)):
+            MODEM.main()
+            self.assertEqual(daemon.call_args.kwargs["webhook_format"], "bark")
+            self.assertEqual(daemon.call_args.kwargs["webhook_chat_id"], "-12")
+            os.environ.update(MUNCH_WEBHOOK_FORMAT="telegram", MUNCH_WEBHOOK_CHAT_ID="-99")
+            MODEM.main()
+            kwargs = daemon.call_args.kwargs
+            self.assertEqual(kwargs["webhook_format"], "telegram")
+            self.assertEqual(kwargs["webhook_chat_id"], "-99")
+        with (mock.patch.object(MODEM, "QrtrRuntime"), mock.patch.object(MODEM.ModemDaemon, "_load_inbox"),
+              mock.patch.object(MODEM.threading, "Thread") as worker):
+            modem = MODEM.ModemDaemon("auto", 1400, **kwargs)
+            modem._notify_webhook_async(self.entry)
+            worker.assert_called_once_with(
+                target=MODEM.post_webhook, args=(self.url, self.entry, "telegram", "-99"), daemon=True,
+            )
+            worker.return_value.start.assert_called_once_with()
+            modem.webhook_url = ""
+            modem._notify_webhook_async(self.entry)
+            worker.assert_called_once()
+
+    def test_transient_failures_then_success(self) -> None:
+        response = mock.MagicMock()
+        response.__enter__.return_value.status = 204
+        opener = mock.Mock(side_effect=[
+            urllib.error.URLError("offline"), TimeoutError(),
+            urllib.error.HTTPError(self.url, 429, "busy", {}, None), response,
+        ])
+        delays = []
+        self.assertTrue(MODEM.post_webhook(self.url, self.entry, opener=opener, sleep_fn=delays.append))
+        self.assertEqual(delays, [1, 2, 4])
+        self.assertEqual(opener.call_count, 4)
+        for call in opener.call_args_list:
+            req = call.args[0]
+            self.assertEqual(req.get_method(), "POST")
+            self.assertEqual(req.get_header("Content-type"), "application/json")
+            self.assertEqual(req.full_url, self.url)
+            self.assertEqual(json.loads(req.data), MODEM.build_webhook_payload(self.url, self.entry))
+            self.assertGreater(call.kwargs["timeout"], 0)
+
+    def test_retry_limits_and_log_privacy(self) -> None:
+        private = f"{self.url} {self.entry['from']} {self.entry['text']}"
+        for code in (400, 401, 403, 404, 408, 429, 500, 503, 599, 600):
+            error = urllib.error.HTTPError(self.url, code, private, {}, None)
+            delays = [1, 2, 4] if code in (429, 500, 503, 599) else []
+            with self.subTest(code=code):
+                self.check_failure(error, delays)
+        self.check_failure(ConnectionResetError(private), [1, 2, 4])
+        self.check_failure(ValueError(private), [])
+        self.check_failure(FileNotFoundError(private), [])
+
+    def check_failure(self, failure: Exception, expected_delays: list[int]) -> None:
+        opener = mock.Mock(side_effect=failure)
+        delays = []
+        with mock.patch.object(MODEM, "log") as log:
+            self.assertFalse(MODEM.post_webhook(self.url, self.entry, opener=opener, sleep_fn=delays.append))
+        self.assertEqual(delays, expected_delays)
+        self.assertEqual(opener.call_count, 1 + len(expected_delays))
+        for secret in ("private-key", self.entry["from"], self.entry["text"]):
+            self.assertNotIn(secret, str(log.call_args_list))
 
 
 class PipelineV2SelfCheckTests(unittest.TestCase):
@@ -53,6 +312,8 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
 
     def test_python_scripts_ast_valid(self) -> None:
         for py in [
+            ROOT / "overlay/usr/local/lib/munch/munch_power.py",
+            ROOT / "overlay/usr/local/sbin/munch-charge-guard.py",
             ROOT / "overlay" / "usr" / "local" / "bin" / "munch-dashboard.py",
             ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-docker-stats.py",
             ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-modem-daemon.py",

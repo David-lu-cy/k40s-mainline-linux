@@ -55,6 +55,8 @@ populate_base_tree() {
   sudo cp -f "$modem_bins"/* "$root_dir/usr/local/sbin/"
   sudo chmod 0755 \
     "$root_dir/usr/local/bin/munch-dashboard.py" \
+    "$root_dir/usr/local/bin/munch-desktop-ctl" \
+    "$root_dir/etc/munch-desktop/labwc/autostart" \
     "$root_dir/usr/local/sbin/"*
 
   for sub in proc sys dev dev/pts; do
@@ -160,6 +162,7 @@ systemctl enable \
   munch-zram.service \
   munch-usb-gadget.service \
   munch-usb-dhcp.service \
+  munch-charge-guard.service \
   munch-dashboard.service \
   munch-tqftpserv-v3.service \
   munch-modem-poweroff.service

@@ -1,0 +1,5 @@
+#!/bin/sh
+# labwc -S owns the normal session. Allow autostart-only launches as well.
+if [ -n "$MUNCH_WAYVNC_CFG" ] && [ "$MUNCH_DESKTOP_SESSION_MANAGED" != 1 ]; then
+  /usr/local/sbin/munch-desktop-launch.sh --session &
+fi

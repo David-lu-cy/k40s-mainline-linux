@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import http.client
 import json
 import os
 import select
@@ -23,6 +24,8 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -644,13 +647,83 @@ def parse_nas_serving_tlvs(tlvs: dict[int, bytes]) -> dict:
     }
 
 
+def build_webhook_payload(url: str, entry: dict, webhook_format: str = "auto", chat_id: str = "") -> dict:
+    fmt = webhook_format.strip().lower()
+    if fmt in ("", "auto"):
+        target = url.lower()
+        if "api.telegram.org/bot" in target:
+            fmt = "telegram"
+        elif "api.day.app" in target or "/bark" in target:
+            fmt = "bark"
+        elif "/message?token=" in target:
+            fmt = "gotify"
+
+    title = f"K40S 5G 短信 ({entry['from']})"
+    if fmt == "bark":
+        return {"title": title, "body": entry["text"], "group": "K40S-SMS"}
+    if fmt == "gotify":
+        return {"title": title, "message": entry["text"], "priority": 8}
+    if fmt == "telegram":
+        payload = {"text": f"K40S 5G 短信\nFrom: {entry['from']}\nTime: {entry['time']}\n{entry['text']}"}
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        recipient = query.get("chat_id", [chat_id.strip()])[0]
+        if recipient:
+            payload["chat_id"] = recipient
+        return payload
+    return entry
+
+
+def post_webhook(
+    url: str, entry: dict, webhook_format: str = "auto", chat_id: str = "",
+    *, opener=urllib.request.urlopen, sleep_fn=time.sleep,
+) -> bool:
+    """Send once plus at most three retries. Exceptions may contain credentials."""
+    try:
+        target = urllib.parse.urlsplit(url)
+        if target.scheme not in ("http", "https") or not target.hostname:
+            return False
+        payload = build_webhook_payload(url, entry, webhook_format, chat_id)
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        for attempt in range(4):
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with opener(req, timeout=5.0) as response:
+                    code = response.status
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                exc.close()
+            except (urllib.error.URLError, TimeoutError, ConnectionError, socket.gaierror,
+                    socket.herror, http.client.IncompleteRead):
+                # HTTPError is a URLError and must be classified by status first.
+                code = None
+
+            if code is not None:
+                if 200 <= code < 300:
+                    return True
+                if code != 429 and not 500 <= code < 600:
+                    break
+            if attempt < 3:
+                sleep_fn(2 ** attempt)
+    except Exception:
+        # Never let a URL, response body or SMS escape via a worker traceback.
+        log("SMS webhook request failed")
+        return False
+    log("SMS webhook delivery failed")
+    return False
+
+
 class ModemDaemon:
-    def __init__(self, apn: str, mtu: int, mux_id: int = 8, debug_pdu: bool = False, webhook_url: str = "") -> None:
+    def __init__(
+        self, apn: str, mtu: int, mux_id: int = 8, debug_pdu: bool = False,
+        webhook_url: str = "", webhook_format: str = "auto", webhook_chat_id: str = "",
+    ) -> None:
         self.configured_apn = apn
         self.mtu = clamp_mtu(mtu, fallback=1400)
         self.mux_id = mux_id
         self.debug_pdu = debug_pdu
         self.webhook_url = webhook_url.strip()
+        self.webhook_format = webhook_format
+        self.webhook_chat_id = webhook_chat_id
         self.rt = QrtrRuntime()
         self.imsd_fd = -1
         self.wms_fd = -1
@@ -734,18 +807,11 @@ class ModemDaemon:
     def _notify_webhook_async(self, entry: dict) -> None:
         if not self.webhook_url.startswith(("https://", "http://")):
             return
-        url = self.webhook_url
-        payload = json.dumps(entry, ensure_ascii=False).encode("utf-8")
-
-        def _post() -> None:
-            try:
-                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(req, timeout=5.0):
-                    pass
-            except Exception as e:
-                log(f"SMS webhook delivery error: {type(e).__name__}")
-
-        threading.Thread(target=_post, daemon=True).start()
+        threading.Thread(
+            target=post_webhook,
+            args=(self.webhook_url, entry, self.webhook_format, self.webhook_chat_id),
+            daemon=True,
+        ).start()
 
     def _record_sms(self, msg: dict, dedup_key: str) -> bool:
         if dedup_key in self.seen_keys:
@@ -1287,6 +1353,11 @@ def _self_test() -> None:
     nas_res = parse_nas_serving_tlvs(nas_t)
     assert nas_res["registered"] and nas_res["is_5gnr"] and nas_res["carrier"] == "中国联通" and nas_res["default_apn"] == "3gnet"
 
+    entry = {"from": "10010", "text": "测试", "time": "18:05"}
+    assert build_webhook_payload("https://api.day.app/key", entry)["body"] == "测试"
+    assert build_webhook_payload("https://example.invalid/message?token=x", entry)["priority"] == 8
+    assert build_webhook_payload("https://api.telegram.org/botx/sendMessage?chat_id=42", entry)["chat_id"] == "42"
+    assert build_webhook_payload("https://example.invalid", entry) == entry
     print("munch-modem-daemon self-test: PASS")
 
 
@@ -1303,7 +1374,11 @@ def main() -> int:
         _self_test()
         return 0
     webhook = os.environ.get("SMS_WEBHOOK_URL", "") or cfg.get("SMS_WEBHOOK_URL", "")
-    return ModemDaemon(args.apn, args.mtu, mux_id=args.mux_id, debug_pdu=args.debug_pdu, webhook_url=webhook).run()
+    return ModemDaemon(
+        args.apn, args.mtu, mux_id=args.mux_id, debug_pdu=args.debug_pdu, webhook_url=webhook,
+        webhook_format=os.getenv("MUNCH_WEBHOOK_FORMAT", cfg.get("MUNCH_WEBHOOK_FORMAT", "auto")),
+        webhook_chat_id=os.getenv("MUNCH_WEBHOOK_CHAT_ID", cfg.get("MUNCH_WEBHOOK_CHAT_ID", "")),
+    ).run()
 
 
 if __name__ == "__main__":

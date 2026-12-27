@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Manage the K40S headless desktop. Only password show prints a secret."""
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+
+SERVICE = "munch-desktop.service"
+DEFAULT_MODE = "1920x1080@60Hz"
+MODE = re.compile(r"[1-9][0-9]{0,4}x[1-9][0-9]{0,4}(?:@[1-9][0-9]{0,2}(?:\.[0-9]+)?(?:Hz)?)?")
+
+
+def read(path):
+    try:
+        return path.read_text(encoding="utf-8").rstrip("\r\n")
+    except (OSError, UnicodeError):
+        return ""
+
+
+def save(path, value):
+    """Replace atomically, keeping the service group even when invoked by root."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            stream.write((value + "\n").encode("utf-8"))
+            if os.name == "posix":
+                os.fchown(stream.fileno(), -1, path.parent.stat().st_gid)
+                os.fchmod(stream.fileno(), 0o640)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def parse_output(report):
+    """Only operate on virtual outputs, even if other monitors are present."""
+    output = None
+    for line in report.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            if output:
+                break
+            if line.startswith(("HEADLESS-", "NOOP-")):
+                output = line.split()[0]
+        elif output and "current" in line:
+            match = re.search(r"(\d+x\d+)(?: px)?,?\s+(\d+(?:\.\d+)?)\s*Hz", line)
+            if match:
+                return output, f"{match[1]}@{float(match[2]):g}Hz"
+    return output, None
+
+
+class Desktop:
+    def __init__(self, root=Path("/")):
+        self.root = root
+        self.live = sys.platform.startswith("linux") and root == Path("/")
+        self.etc = root / "etc/munch-desktop"
+        self.runtime = root / "run/munch-desktop"
+        self.mode_file = root / "var/lib/munch-desktop/mode"
+        self.password_file = self.etc / "vnc-password"
+
+    def run(self, *cmd, check=False):
+        if not self.live:
+            return ""
+        env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime),
+                   WAYLAND_DISPLAY=read(self.runtime / "display") or "wayland-0",
+                   LC_ALL="C")
+        try:
+            return subprocess.run(cmd, env=env, text=True, capture_output=True,
+                                  check=check, timeout=30 if cmd[0] == "systemctl" else 5).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            if check:
+                raise RuntimeError(f"{cmd[0]} failed: {exc}") from exc
+            return ""
+
+    def configured_mode(self):
+        for mode in (read(self.mode_file), read(self.runtime / "default-mode"),
+                     os.getenv("MUNCH_DESKTOP_MODE") if self.live else None):
+            if mode and MODE.fullmatch(mode):
+                return mode
+        return DEFAULT_MODE
+
+    def mode(self, value, apply=False):
+        if value is not None and not MODE.fullmatch(value):
+            raise ValueError("expected WxH or WxH@Hz, e.g. 1920x1080@60Hz")
+        target = value or self.configured_mode()
+        if value is not None:
+            save(self.mode_file, target)
+        if self.live:
+            output, current = parse_output(self.run("wlr-randr"))
+            if not apply and value is None:
+                print(current or target)
+                return
+            if not output:
+                raise RuntimeError("no headless output, mode retained for the next session")
+            self.run("wlr-randr", "--output", output, "--custom-mode", target, check=True)
+        print(target)
+
+    def password(self, action, value):
+        if action == "show":
+            secret = read(self.password_file)
+            if not secret:
+                raise ValueError("password unavailable")
+            print(secret)
+            return
+        if action == "rotate":
+            value = secrets.token_hex(8)
+        if not value or len(value) < 8 or any(c in value for c in "\r\n\0"):
+            raise ValueError("password must be at least 8 characters without CR, LF or NUL")
+        save(self.password_file, value)
+        print("Password saved. Run munch-desktop-ctl restart to apply.")
+
+    def status(self):
+        proc = self.root / "proc"
+        processes = dict.fromkeys(("labwc", "wayvnc", "waybar"), False)
+        for pid in proc.glob("[0-9]*"):
+            name = read(pid / "comm")
+            if name not in processes:
+                continue
+            if any(SERVICE in line.split("/") for line in read(pid / "cgroup").splitlines()):
+                processes[name] = True
+        cfg = {}
+        for line in read(self.runtime / "wayvnc.conf").splitlines():
+            key, _, value = line.partition("=")
+            if key in {"address", "port", "enable_auth"}:
+                cfg[key] = value
+        port = cfg.get("port", "")
+        port = int(port) if port.isdecimal() and len(port) <= 5 else 5900
+        listening = False
+        for table in ("tcp", "tcp6"):
+            for line in read(proc / "net" / table).splitlines():
+                fields = line.split()
+                if len(fields) >= 4 and fields[3] == "0A" and fields[1].endswith(f":{port:04X}"):
+                    listening = True
+        _, current = parse_output(self.run("wlr-randr"))
+        configured = self.configured_mode()
+        return {
+            "service": self.run("systemctl", "is-active", SERVICE) or "unknown",
+            "address": cfg.get("address"), "port": port, "listening": listening,
+            "auth": cfg.get("enable_auth", "true") == "true",
+            "mode": current or configured, "configured_mode": configured,
+            "password_ready": bool(read(self.password_file)),
+            "rsa_ready": bool(read(self.etc / "rsa_key.pem")),
+            "tls_ready": all(read(self.etc / f"tls_{part}.pem") for part in ("key", "cert")),
+            **processes,
+        }
+
+
+def self_test():
+    with tempfile.TemporaryDirectory() as directory:
+        desktop = Desktop(Path(directory))
+
+        def invoke(*args):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                main(args, desktop)
+            return out.getvalue().strip()
+
+        assert not json.loads(invoke("status", "--json"))["password_ready"]
+        invoke("password", "set", "test-only-pass")
+        assert invoke("password", "show") == "test-only-pass"
+        invoke("password", "rotate")
+        assert re.fullmatch("[0-9a-f]{16}", invoke("password"))
+        assert json.loads(invoke("status", "--json"))["password_ready"]
+        assert invoke("mode") == DEFAULT_MODE
+        for valid in ("1280x720", "2400x1080@60Hz"):
+            invoke("mode", valid)
+            assert invoke("mode") == valid
+            assert desktop.mode_file.read_bytes() == (valid + "\n").encode()
+        for invalid in ("0x0", "bad", "1x2@0Hz", "1280x720\n"):
+            try:
+                invoke("mode", invalid)
+            except ValueError:
+                continue
+            raise AssertionError(invalid)
+        assert invoke("mode") == "2400x1080@60Hz"
+    print("munch-desktop-ctl self-test: PASS")
+
+
+def main(argv=None, desktop=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("status").add_argument("--json", action="store_true")
+    password = commands.add_parser("password")
+    password.add_argument("action", nargs="?", choices=("show", "rotate", "set"), default="show")
+    password.add_argument("secret", nargs="?")
+    mode = commands.add_parser("mode")
+    mode.add_argument("value", nargs="?")
+    mode.add_argument("--apply", action="store_true", help="apply the saved mode at session start")
+    commands.add_parser("restart")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if desktop is None:
+        desktop = Desktop()
+        if not desktop.live:
+            parser.error("requires Linux, use --self-test for offline validation")
+    if args.command == "status":
+        info = desktop.status()
+        print(json.dumps(info) if args.json else "\n".join(f"{k}: {v}" for k, v in info.items()))
+    elif args.command == "password":
+        if (args.action == "set") != (args.secret is not None):
+            parser.error("only password set requires a password")
+        desktop.password(args.action, args.secret)
+    elif args.command == "mode":
+        desktop.mode(args.value, args.apply)
+    elif args.command == "restart":
+        desktop.run("systemctl", "restart", SERVICE, check=True)
+    else:
+        parser.error("specify a command or --self-test")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError) as error:
+        sys.exit(str(error))

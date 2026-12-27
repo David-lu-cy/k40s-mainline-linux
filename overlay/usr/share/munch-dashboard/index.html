@@ -1316,8 +1316,8 @@
                max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
       transition: transform .6s ease;
     }
-    [data-hole="left"] .pixel-shift-stage { padding-left: calc(var(--safe) + 4px); }
-    [data-hole="right"] .pixel-shift-stage { padding-right: calc(var(--safe) + 4px); }
+    .oled-dashboard[data-hole="left"] .pixel-shift-stage { padding-left: calc(var(--safe) + 4px); }
+    .oled-dashboard[data-hole="right"] .pixel-shift-stage { padding-right: calc(var(--safe) + 4px); }
     .zen-clock .nav-rail, .zen-clock .clock-bottom-dock { visibility: hidden; }
 
     /* 侧栏 */
@@ -1427,7 +1427,53 @@
     .clock-main-col, .clock-bottom-dock, .orbital-dial { -webkit-backdrop-filter: var(--material); backdrop-filter: var(--material); }
     .clock-main-col { background-color: rgba(28,28,30,.32); border: 1px solid var(--mv-border); border-radius: 12px; padding: 10px 14px; }
     .clock-digit, .clock-colon { color: var(--mv-text); text-shadow: none; }
-    .clock-bottom-dock { background-color: rgba(28,28,30,.78); }
+    .clock-bottom-dock { background-color: rgba(28,28,30,.78); max-width: 100%; gap: 5px; }
+    .dock-pills, .dock-pill { min-width: 0; }
+    .dock-pill { padding: 2px 7px; gap: 6px; }
+    .topbar-right, .inbox-toggle, .power-badge { flex-shrink: 0; }
+    .topbar-right { gap: 2px; }
+    .topbar-left { overflow: hidden; }
+    .topbar-left .meta-sep { font-size: 0; }
+    #topUptime { flex-shrink: 0; }
+    #cardPower .sub-stat-row { color: var(--mv-text-secondary); font-size: 10.5px; }
+    #cardPower .hero-val { font-size: 25px; }
+    .power-badge, .inbox-toggle, .inbox-panel {
+      -webkit-backdrop-filter: blur(20px) saturate(155%);
+      backdrop-filter: blur(20px) saturate(155%);
+      border: 1px solid var(--mv-edge);
+      box-shadow: var(--elevation);
+    }
+    .power-badge, .inbox-toggle {
+      border-radius: 20px;
+      background-color: rgba(10,132,255,.14);
+      color: var(--blue);
+      white-space: nowrap;
+      font: 550 11px/1.3 system-ui, sans-serif;
+    }
+    .power-badge { padding: 3px 7px; }
+    .power-badge.bypass, .sms-count.has-otp {
+      color: var(--mint);
+      background-color: rgba(102,228,213,.14);
+      border-color: rgba(102,228,213,.26);
+    }
+    .inbox-toggle {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 5px 0 10px;
+      color: var(--mv-text);
+    }
+    .inbox-toggle::after, .copy-otp::after { content: ""; position: absolute; inset: -6px 0; }
+    .sms-count {
+      padding: 0 5px;
+      border-radius: 10px;
+      min-width: 19px;
+      line-height: 19px;
+      background: var(--mv-edge);
+      color: var(--mv-text-secondary);
+    }
     .dock-pill { color: var(--mv-text-secondary); border-color: var(--mv-border); transition: var(--feedback); }
     .bento-card, .table-card, .net-detail-card, .lucy-dock-card { background-color: rgba(44,44,46,.74); border-color: var(--mv-border); }
     .bento-card:hover, .lucy-dock-card:hover, .net-detail-card:hover { border-color: var(--mv-edge); background-color: rgba(58,58,60,.66); }
@@ -1461,6 +1507,87 @@
     @media (max-width: 700px) {
       .preview-shell { padding: 8px 4px; gap: 8px; }
       .preview-toolbar { max-height: 86px; overflow: hidden; }
+    }
+    /* 收件箱随舞台微移，遮罩与两列滚动区均裁剪在屏内。 */
+    .inbox-layer {
+      position: absolute;
+      inset: 0;
+      z-index: 4;
+      display: flex;
+      justify-content: flex-end;
+      padding: 10px;
+      overflow: hidden;
+      background: rgba(0,0,0,.38);
+      visibility: hidden;
+      opacity: 0;
+      transition: opacity .2s ease, visibility 0s .2s;
+    }
+    [data-hole="right"] .inbox-layer { padding-right: calc(var(--safe) + 6px); }
+    [data-hole="left"] .inbox-layer { padding-left: calc(var(--safe) + 6px); }
+    .inbox-layer.open { visibility: visible; opacity: 1; transition-delay: 0s; }
+    .inbox-panel {
+      width: min(610px, 100%);
+      min-width: 0;
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr);
+      border-radius: 18px;
+      background: rgba(28,28,30,.81);
+      padding: 0 14px 14px;
+      transform: translateX(100%);
+      transition: transform .22s ease-out;
+      font-size: 12px;
+    }
+    .open .inbox-panel { transform: translateX(0); }
+    .inbox-head, .inbox-meta, .otp-row, .inbox-auth:not([hidden]) {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .inbox-head { height: 50px; border-bottom: 1px solid var(--mv-edge); }
+    .inbox-head h2 { font-size: 16px; font-weight: 600; margin-right: auto; }
+    .inbox-auth input {
+      width: 145px;
+      padding: 6px 9px;
+      color: var(--mv-text);
+      background: rgba(0,0,0,.25);
+      border: 1px solid var(--mv-edge);
+      border-radius: 8px;
+      font-size: 12px;
+      user-select: text;
+    }
+    .inbox-auth button { color: var(--blue); padding: 0 6px; height: 42px; }
+    .inbox-close { width: 42px; height: 42px; margin-right: -8px; font-size: 23px; color: var(--mv-text-secondary); }
+    .inbox-columns { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 12px; }
+    .inbox-columns section { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+    .inbox-columns h3 { font-size: 12px; font-weight: 550; line-height: 36px; color: var(--mv-text-secondary); }
+    .inbox-columns h3 span { margin-left: 6px; color: var(--blue); }
+    .inbox-list {
+      min-height: 0;
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      overflow-wrap: anywhere;
+      user-select: text;
+      -webkit-user-select: text;
+      line-height: 1.5;
+    }
+    .inbox-list article, .inbox-empty {
+      padding: 10px 12px;
+      border: 1px solid var(--mv-border);
+      border-radius: 12px;
+      background: rgba(255,255,255,.065);
+    }
+    .inbox-list article + article { margin-top: 8px; }
+    .inbox-meta, .otp-row { justify-content: space-between; }
+    .inbox-meta time, .inbox-empty, .custom-sub { color: var(--mv-text-secondary); font-size: 11px; }
+    .sms-body { margin-top: 4px; white-space: pre-wrap; color: rgba(255,255,255,.84); }
+    .otp-row { margin-top: 8px; }
+    .otp-row code { color: var(--mint); font: 600 21px var(--mono); letter-spacing: .09em; }
+    .copy-otp { position: relative; height: 30px; min-width: 90px; background: rgba(10,132,255,.22); color: #a4d3ff; }
+    .custom-value { display: block; margin: 2px 0; font-size: 17px; font-weight: 550; color: var(--blue); }
+    @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+      .inbox-panel { background: var(--mv-bg-deep); }
     }
   </style>
 </head>
@@ -1553,6 +1680,7 @@
                   <span class="subtle-meta mono" id="topUptime">运行 14天 06:42</span>
                 </div>
                 <div class="topbar-right">
+                  <button class="inbox-toggle" aria-haspopup="dialog" aria-controls="inboxDrawer" aria-expanded="false">短信 / 扩展<span class="sms-count">0</span></button>
                   <span class="capsule temp-cool mono" id="topTempCapsule">SoC 46.5℃</span>
                   <span class="capsule mono" id="topPowerCapsule">⚡ 84% · +4.5W</span>
                   <span class="capsule mono" style="color:#8b95a9;cursor:pointer;" id="topShiftCapsule" onclick="sleepPanelNow()" title="点击立即息屏（轻触屏幕唤醒）">OLED防烧屏</span>
@@ -1611,10 +1739,11 @@
                   <div class="clock-bottom-dock">
                     <div class="dock-pills mono">
                       <span class="dock-pill" id="clkPillCpu" onclick="switchTab('overview')" title="点击查看系统总览">CPU 28.4% · 46.5℃</span>
-                      <span class="dock-pill" id="clkPillMem" onclick="switchTab('overview')" title="点击查看内存与电源">RAM 3.84G · ⚡84%</span>
+                      <span class="dock-pill" id="clkPillMem" onclick="switchTab('overview')" title="点击查看内存与电源"><span id="clkPowerText">RAM 3.84G · ⚡60%</span><span class="power-badge" id="clkPowerBadge" hidden></span></span>
                       <span class="dock-pill" id="clkPillNet" onclick="switchTab('network')" style="color:#7dd3fc;" title="点击查看网络详情">5G ↓ 4.82 MB/s</span>
                       <span class="dock-pill" id="clkPillDk" onclick="switchTab('docker')" title="点击查看 Docker 容器">Docker 5 运行</span>
                     </div>
+                    <button class="inbox-toggle" aria-haspopup="dialog" aria-controls="inboxDrawer" aria-expanded="false">短信 / 扩展<span class="sms-count">0</span></button>
                     <button class="zen-toggle-btn" onclick="enterZenClock(event)" title="隐藏侧边栏与状态条，轻触屏幕恢复">纯享壁纸</button>
                   </div>
                 </div>
@@ -1678,12 +1807,16 @@
                       </div>
                       <div class="metric-hero">
                         <span class="hero-val mono" id="batPct">84%</span>
-                        <span class="hero-sub mono" id="batPower">+4.58W</span>
+                        <span class="power-badge" id="batModeText">--</span>
                       </div>
                       <div class="batt-segments" id="batSegments"></div>
                       <div class="sub-stat-row mono">
-                        <span id="batModeText" style="color:#2dd4bf;">旁路直供</span>
-                        <span id="batVoltCurr">4.18V·1.1A</span>
+                        <span id="batPower">--</span>
+                        <span id="batVoltCurr">--</span>
+                      </div>
+                      <div class="sub-stat-row">
+                        <span>循环次数 <b id="batCycles">--</b></span>
+                        <span>健康度 <b id="batHealth">--</b></span>
                       </div>
                     </div>
 
@@ -1827,6 +1960,29 @@
               </section>
 
             </div>
+
+            <div class="inbox-layer" id="inboxLayer">
+              <aside class="inbox-panel" id="inboxDrawer" role="dialog" aria-modal="true" aria-labelledby="inboxTitle">
+                <header class="inbox-head">
+                  <h2 id="inboxTitle">短信 / 扩展</h2>
+                  <form class="inbox-auth" id="inboxAuth" hidden>
+                    <input id="smsToken" type="password" aria-label="短信鉴权令牌" placeholder="输入鉴权令牌" autocomplete="off" required />
+                    <button id="authAction">解锁短信</button>
+                  </form>
+                  <button class="inbox-close" id="inboxClose" aria-label="关闭抽屉">×</button>
+                </header>
+                <div class="inbox-columns">
+                  <section>
+                    <h3>5G 短信收件箱<span id="smsTotal">0</span></h3>
+                    <div class="inbox-list" id="smsList" tabindex="0" aria-label="短信列表"></div>
+                  </section>
+                  <section>
+                    <h3>自定义卡片<span id="customTotal">0</span></h3>
+                    <div class="inbox-list" id="customList" tabindex="0" aria-label="自定义卡片列表"></div>
+                  </section>
+                </div>
+              </aside>
+            </div>
           </div>
         </div>
       </div>
@@ -1956,9 +2112,39 @@
       };
     }
 
+    function normalizeBattery(bat) {
+      const rawStatus = String(bat.status || 'Unknown');
+      const status = rawStatus.trim().toLowerCase();
+      const pct = Number(bat.pct) || 0;
+      const validLimit = Number.isFinite(bat.limit_pct) && bat.limit_pct > 0 && bat.limit_pct <= 100;
+      const validResume = Number.isFinite(bat.resume_pct) && bat.resume_pct >= 0 && bat.resume_pct <= 100;
+      const limitPct = validLimit ? bat.limit_pct : 60;
+      const resumePct = validResume ? bat.resume_pct : 45;
+      const bypassActive = bat.bypass_active === true || bat.mode === 'bypass' ||
+        (bat.bypass_active == null && !bat.mode && status === 'not charging' && pct >= resumePct);
+      // 旧版只有 status。带阈值的守护数据可用显式在线标志覆盖。
+      const guard = bat.guard_online == null ? bat.guard_active : bat.guard_online;
+      const guardOnline = typeof guard === 'boolean' ? guard : validLimit || validResume;
+      const mode = bypassActive ? 'bypass' : (bat.mode || status);
+      const isDischarging = mode === 'discharging';
+      const modeText = bypassActive ? '旁路直供' : isDischarging ? '电池供电' :
+        mode === 'charging' ? '充电中' : status === 'full' ? '已充满' : '外部供电';
+      return {
+        pct, rawStatus, mode, modeText, isDischarging, bypassActive, guardOnline, limitPct, resumePct,
+        cycleCount: Number.isInteger(bat.cycle_count) && bat.cycle_count >= 0 ? bat.cycle_count : null,
+        healthPct: Number.isFinite(bat.health_pct) && bat.health_pct >= 0 ? bat.health_pct : null,
+        watts: bat.watts == null ? null : Number(bat.watts),
+        voltV: bat.volt_v == null ? null : Number(bat.volt_v),
+        currA: bat.curr_a == null ? null : Number(bat.curr_a),
+        tempC: Number(bat.temp_c) || 0
+      };
+    }
+
     function normalizeStatsPayload(raw) {
-      if (raw && raw.memory && raw.power && raw.network && raw.network.cell5g) {
-        return raw;
+      const sms = Array.isArray(raw.sms) ? raw.sms.filter(item => item && typeof item === 'object') : [];
+      const custom = Array.isArray(raw.custom) ? raw.custom.filter(item => item && typeof item === 'object') : [];
+      if (raw.memory && raw.power && raw.network && raw.network.cell5g) {
+        return Object.assign({}, raw, { sms, custom });
       }
       const cpu = raw.cpu || {};
       const gpu = raw.gpu || {};
@@ -1989,14 +2175,6 @@
       const chUsb = sumChannel(['usb', 'ncm', 'rndis', 'enx']);
       const nd = raw.net_details || null;
       const primary = (nd && nd.primary) || (ch5g.online ? 'cell5g' : (chWifi.online ? 'wifi' : (chUsb.online ? 'usb' : '')));
-
-      const rawStatus = String(bat.status || 'Unknown');
-      const statusLow = rawStatus.toLowerCase();
-      const isDischarging = statusLow === 'discharging';
-      let modeText = '外部供电';
-      if (isDischarging) modeText = '电池供电';
-      else if (statusLow === 'charging') modeText = '充电中';
-      else if (statusLow === 'full' || statusLow === 'not charging') modeText = '满电旁路';
 
       const containers = Array.isArray(raw.docker) ? raw.docker.map((c) => mapBackendContainer(c, hostMemMb)) : [];
       const runningCount = containers.filter((c) => c.state === 'running').length;
@@ -2036,16 +2214,9 @@
           dockerTotalGb: Math.max(0.1, disk.docker_total_gb !== undefined ? Number(disk.docker_total_gb) : Number(disk.total_gb) || 1),
           dockerPct: disk.docker_pct !== undefined ? Number(disk.docker_pct) : Number(disk.pct) || 0
         },
-        power: {
-          pct: Number(bat.pct) || 0,
-          modeText,
-          isDischarging,
-          watts: bat.watts !== undefined && bat.watts !== null ? Number(bat.watts) : null,
-          voltV: bat.volt_v !== undefined && bat.volt_v !== null ? Number(bat.volt_v) : null,
-          currA: bat.curr_a !== undefined && bat.curr_a !== null ? Number(bat.curr_a) : null,
-          tempC: Number(bat.temp_c) || 0,
-          rawStatus
-        },
+        sms,
+        custom,
+        power: normalizeBattery(bat),
         network: {
           primary,
           modemText: String(net.modem || ''),
@@ -2095,17 +2266,22 @@
       async _pollOnce() {
         let nextMs = ADAPTER_CONFIG.refreshMs;
         try {
-          const res = await fetch(ADAPTER_CONFIG.statsUrl, { cache: 'no-store' });
+          const token = smsToken;
+          const res = await fetch(ADAPTER_CONFIG.statsUrl, {
+            cache: 'no-store', mode: 'same-origin', redirect: 'error',
+            headers: token ? { Authorization: 'Bearer ' + token } : {}
+          });
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const raw = await res.json();
+          if (token !== smsToken) return;
           this._probed = true;
           liveApiActive = true;
           setConnectionAlive(true);
           const mapped = normalizeStatsPayload(raw);
           if (mapped.screen) {
             panelAwake = mapped.screen.awake;
-            const isLocal = location.hostname === '127.0.0.1' || location.hostname === '::1' || location.hostname === 'localhost';
-            if (!panelAwake && isLocal) {
+            if (!panelAwake && localKiosk) {
+              closeInbox();
               this.schedulePoll(ADAPTER_CONFIG.sleepRefreshMs);
               return;
             }
@@ -2640,15 +2816,23 @@
           cpu: { pct: this.cpuBase, load: stress ? '5.84' : '1.12', tempC: cpuTemp },
           gpu: { pct: this.gpuBase, freqMhz: stress ? 670 : (this.gpuBase > 25 ? 490 : 305), tempC: gpuTemp },
           memory: { usedGb: this.memUsed, totalGb: 7.48, swapUsedGb: stress ? 1.48 : 0.42, swapTotalGb: 4.0 },
-          power: {
-            pct: stress ? 68 : 84,
-            modeText: stress ? '高载放电' : '旁路直供',
-            isDischarging: stress,
-            watts: stress ? -(6.4 + Math.random() * 1.1) : (4.3 + Math.random() * 0.45),
-            voltV: stress ? 3.92 : 4.18,
-            currA: stress ? -1.68 : 1.09,
-            tempC: batTemp
-          },
+          sms: [
+            { from: '10690001', time: '2026-12-28 12:34', text: '[12:34] 您的验证码为 482910，5 分钟内有效，请勿向他人透露。' },
+            { from: 'K40S Demo', time: '2026-12-28 12:18', text: 'Your login code is A7K2P9. Do not share it.' },
+            { from: '10010', time: '2026-12-28 10:06', text: '[10:06] 本月套餐流量剩余 18.6 GB。' }
+          ],
+          custom: [
+            { label: '本月流量', value: '18.6 GB', sub: '5G 套餐剩余' },
+            { label: '最近备份', value: '09:42', sub: '已同步 128 个文件' },
+            { label: '家庭网络', value: '12 ms', sub: '网关延迟' }
+          ],
+          power: normalizeBattery({
+            pct: stress ? 52 : 60, status: stress ? 'Discharging' : 'Not charging',
+            bypass_active: !stress, mode: stress ? 'discharging' : 'bypass',
+            limit_pct: 60, resume_pct: 45, cycle_count: 186, health_pct: 94.6,
+            watts: stress ? -(6.4 + Math.random() * 1.1) : 0,
+            volt_v: stress ? 3.92 : 3.98, curr_a: stress ? -1.68 : 0, temp_c: batTemp
+          }),
           network: {
             cell5g: { rxBps: rx5g, txBps: tx5g },
             wifi:   { rxBps: rxWifi, txBps: txWifi },
@@ -2715,7 +2899,7 @@
       if (arr.length > HISTORY_LEN) arr.shift();
     }
 
-    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const SVG_NS = document.querySelector('.nav-btn svg').namespaceURI;
 
     function ensureSvgPaths(box, viewBox, count) {
       let svg = box.querySelector('svg');
@@ -2774,7 +2958,176 @@
       paths[1].setAttribute('stroke-width', '1.5');
     }
 
-    function renderOverview(d) {
+    /* ==================== 5G 短信与外部卡片 ==================== */
+    function extractOtp(text) {
+      const body = String(text || '').replace(/^\s*\[\d{2}:\d{2}\]\s*/, '')
+        .replace(/\d{4}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}/g, ' ')
+        .replace(/\d{1,2}:\d{2}(?::\d{2})?(?:[+-]\d{4})?/g, ' ')
+        .replace(/(?:订单号?|尾号)\s*\d+\s*的/g, ' ');
+      const keyword = /验证码|校验码|动态码|\b(?:code|otp|pin)(?![a-z])/ig;
+      let match;
+      while ((match = keyword.exec(body))) {
+        const after = body.slice(keyword.lastIndex, keyword.lastIndex + 32);
+        const before = body.slice(Math.max(0, match.index - 32), match.index);
+        // 允许关键词与验证码之间夹有短语，避免截取长号码或普通英文单词。
+        const next = after.match(/^(?:\D{0,19}[^a-z0-9])?(?=[a-z]{0,7}\d)([a-z0-9]{4,8})(?![a-z0-9])/i);
+        if (next) return next[1];
+        const prev = before.match(/(?:^|[^a-z0-9])([a-z0-9]{4,8})(?:\s+is\s+(?:your|the))?[^a-z0-9]{0,12}$/i);
+        if (prev && /\d/.test(prev[1])) return prev[1];
+      }
+      // 无关键词时只接受独立数字，跳过年份、紧凑日期和带单位的时间。
+      const digits = /(?:^|[^a-z0-9])(\d{4,8})(?![a-z0-9]|年|月|日|时|分|秒)/ig;
+      while ((match = digits.exec(body))) {
+        if (!/^(?:19|20)\d{2}(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])?)?$/.test(match[1])) return match[1];
+      }
+      return '';
+    }
+
+    async function writeClipboard(value) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(value);
+          return true;
+        }
+      } catch (_) { /* 受限剪贴板环境继续尝试选区复制 */ }
+      const previous = document.activeElement;
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.readOnly = true;
+      ta.style.cssText = 'position:fixed;left:0;top:0;opacity:0;pointer-events:none;';
+      document.body.appendChild(ta);
+      try {
+        ta.select();
+        return document.execCommand('copy');
+      } catch (_) {
+        return false;
+      } finally {
+        ta.remove();
+        if (previous) previous.focus({ preventScroll: true });
+      }
+    }
+
+    function inboxNode(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text != null) node.textContent = text;
+      return node;
+    }
+
+    function smsCard(item, otp) {
+      const card = inboxNode('article');
+      const meta = card.appendChild(inboxNode('div', 'inbox-meta'));
+      meta.appendChild(inboxNode('strong', '', item.from || '未知发件人'));
+      meta.appendChild(inboxNode('time', '', item.time || '--'));
+      card.appendChild(inboxNode('p', 'sms-body', item.text));
+      if (otp) {
+        const row = card.appendChild(inboxNode('div', 'otp-row'));
+        row.appendChild(inboxNode('code', '', otp));
+        const button = row.appendChild(inboxNode('button', 'copy-otp', '复制验证码'));
+        button.setAttribute('aria-live', 'polite');
+        button.onclick = async () => {
+          button.textContent = await writeClipboard(otp) ? '已复制' : '请手动复制';
+          setTimeout(() => { button.textContent = '复制验证码'; }, 1600);
+        };
+      }
+      return card;
+    }
+
+    function customCard(item) {
+      const card = inboxNode('article');
+      card.appendChild(inboxNode('span', '', item.label || '自定义指标'));
+      card.appendChild(inboxNode('strong', 'custom-value', item.value == null ? '--' : item.value));
+      if (item.sub) card.appendChild(inboxNode('p', 'custom-sub', item.sub));
+      return card;
+    }
+
+    const inboxLayer = document.getElementById('inboxLayer');
+    const inboxAuth = document.getElementById('inboxAuth');
+    const tokenField = document.getElementById('smsToken');
+    const localKiosk = ['127.0.0.1', '[::1]', 'localhost'].includes(location.hostname);
+    let smsToken = '';
+    let inboxOpener = null;
+    let lastSms, lastCustom;
+
+    function renderSms(sms) {
+      const key = JSON.stringify(sms);
+      if (key === lastSms) return;
+      lastSms = key;
+      const codes = sms.map(item => extractOtp(item.text));
+      const hasOtp = codes.some(Boolean);
+      document.querySelectorAll('.sms-count').forEach(count => {
+        count.textContent = sms.length;
+        count.classList.toggle('has-otp', hasOtp);
+        count.title = hasOtp ? '有可复制的验证码' : '短信数量';
+      });
+      document.getElementById('smsTotal').textContent = sms.length;
+      const empty = smsToken ? '未收到短信，请检查令牌或稍后再试。' :
+        '暂无短信。本机 Kiosk 直接显示收件箱，远端浏览器需在顶部鉴权解锁后才能查看短信。';
+      const cards = sms.map((item, i) => smsCard(item, codes[i]));
+      if (!cards.length) cards.push(inboxNode('p', 'inbox-empty', empty));
+      document.getElementById('smsList').replaceChildren(...cards);
+    }
+
+    function updateInbox(sms = [], custom = []) {
+      inboxAuth.hidden = !liveApiActive || localKiosk;
+      renderSms(sms);
+      const key = JSON.stringify(custom);
+      if (key === lastCustom) return;
+      lastCustom = key;
+      document.getElementById('customTotal').textContent = custom.length;
+      const cards = custom.map(customCard);
+      if (!cards.length) cards.push(inboxNode('p', 'inbox-empty', '暂无卡片。通过 /api/custom 添加指标后将在此显示。'));
+      document.getElementById('customList').replaceChildren(...cards);
+    }
+
+    // 仅在本页内存中保留令牌，仅随同源统计请求发送。
+    inboxAuth.onsubmit = event => {
+      event.preventDefault();
+      smsToken = smsToken ? '' : tokenField.value.trim();
+      tokenField.value = '';
+      tokenField.disabled = Boolean(smsToken);
+      tokenField.hidden = Boolean(smsToken);
+      document.getElementById('authAction').textContent = smsToken ? '清除令牌' : '解锁短信';
+      lastSms = undefined;
+      renderSms([]);
+      DashboardDataAdapter.schedulePoll(0);
+    };
+
+    function setInboxOpen(open) {
+      inboxLayer.classList.toggle('open', open);
+      document.querySelectorAll('.inbox-toggle').forEach(btn => btn.setAttribute('aria-expanded', String(open)));
+      document.querySelectorAll('#pixelShiftStage > .nav-rail, #pixelShiftStage > .workspace').forEach(el => {
+        el.inert = open;
+      });
+      if (open) document.getElementById('inboxClose').focus({ preventScroll: true });
+      else {
+        tokenField.value = '';
+        inboxOpener.focus({ preventScroll: true });
+        inboxOpener = null;
+      }
+    }
+
+    function closeInbox() {
+      if (inboxOpener) setInboxOpen(false);
+    }
+
+    document.querySelectorAll('.inbox-toggle').forEach(btn => {
+      btn.onclick = () => {
+        inboxOpener = btn;
+        setInboxOpen(true);
+      };
+    });
+    document.getElementById('inboxClose').onclick = closeInbox;
+    inboxLayer.onclick = event => { if (event.target === inboxLayer) closeInbox(); };
+    inboxLayer.addEventListener('scroll', resetIdleClockTimer, true);
+    document.addEventListener('keydown', event => {
+      if (!inboxOpener) return;
+      resetIdleClockTimer();
+      if (event.key === 'Escape') closeInbox();
+    });
+
+    function renderOverview(d, preview = false) {
+      if (!preview || !liveApiActive) updateInbox(d.sms, d.custom);
       const n = d.network;
       const hasWatts = d.power.watts !== null && d.power.watts !== undefined && !Number.isNaN(d.power.watts);
       const sign = hasWatts && d.power.watts >= 0 ? '+' : '';
@@ -2804,7 +3157,7 @@
       document.getElementById('navDockerCount').textContent = runCnt;
       document.getElementById('clkPillCpu').textContent = `CPU ${d.cpu.pct.toFixed(1)}% · ${d.cpu.tempC.toFixed(1)}℃`;
       document.getElementById('clkPillCpu').style.color = d.cpu.tempC >= 75 ? '#ff8c99' : '#e8f0f7';
-      document.getElementById('clkPillMem').textContent = `RAM ${d.memory.usedGb.toFixed(2)}G · ${d.power.isDischarging ? '🔋' : '⚡'}${d.power.pct}%`;
+      document.getElementById('clkPowerText').textContent = `RAM ${d.memory.usedGb.toFixed(2)}G · ${d.power.isDischarging ? '🔋' : '⚡'}${d.power.pct}%`;
       document.getElementById('clkPillNet').textContent = `${primaryLabel} ↓ ${formatRate(primaryRx)}`;
       document.getElementById('clkPillDk').textContent = `Docker ${runCnt} 运行`;
 
@@ -2873,12 +3226,19 @@
       // 电源与电池 (BMS)
       document.getElementById('batPct').textContent = d.power.pct + '%';
       const batPwrEl = document.getElementById('batPower');
-      batPwrEl.textContent = hasWatts ? `${sign}${d.power.watts.toFixed(2)}W` : (d.power.rawStatus || d.power.modeText);
+      batPwrEl.textContent = hasWatts ? `${sign}${d.power.watts.toFixed(2)}W` : '-- W';
       batPwrEl.style.color = d.power.isDischarging ? '#f2c477' : '#70e5cc';
       applyTempBadge(document.getElementById('batTempPill'), d.power.tempC);
-      const modeEl = document.getElementById('batModeText');
-      modeEl.textContent = d.power.modeText;
-      modeEl.style.color = d.power.isDischarging ? '#f2c477' : '#70e5cc';
+      const { bypassActive, guardOnline, limitPct = 60, cycleCount, healthPct } = d.power;
+      const badge = bypassActive ? `${limitPct}% 旁路直供` : guardOnline ? `${limitPct}% 限充护航` : '';
+      const clockBadge = document.getElementById('clkPowerBadge');
+      clockBadge.hidden = !badge;
+      for (const el of [clockBadge, document.getElementById('batModeText')]) {
+        el.textContent = badge || d.power.modeText;
+        el.classList.toggle('bypass', Boolean(bypassActive));
+      }
+      document.getElementById('batCycles').textContent = cycleCount == null ? '--' : cycleCount;
+      document.getElementById('batHealth').textContent = healthPct == null ? '--' : healthPct + '%';
       const hasVC = d.power.voltV !== null && d.power.voltV !== undefined && d.power.currA !== null && d.power.currA !== undefined;
       document.getElementById('batVoltCurr').textContent = hasVC
         ? `${d.power.voltV.toFixed(2)}V·${Math.abs(d.power.currA).toFixed(2)}A`
@@ -3135,6 +3495,7 @@
       if (!sec || sec <= 0) return;
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
+        closeInbox();
         if (currentTab !== 'clock') switchTab('clock');
       }, sec * 1000);
     }
@@ -3165,22 +3526,11 @@
       refreshNetworkView();
     }
 
-    function copyText(val) {
+    async function copyText(val) {
       const cleanIp = String(val || '').split('/')[0].trim();
       if (!cleanIp || cleanIp === '-' || cleanIp === '未分配') return;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(cleanIp).catch(() => {});
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = cleanIp;
-        ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none;';
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); } catch (_) {}
-        ta.remove();
-      }
       const tip = document.getElementById('copyToast');
-      tip.textContent = `已复制 ${cleanIp}`;
+      tip.textContent = await writeClipboard(cleanIp) ? `已复制 ${cleanIp}` : '请手动复制';
       tip.classList.add('show');
       setTimeout(() => tip.classList.remove('show'), 1600);
     }
@@ -3257,7 +3607,7 @@
     function toggleThermalStress() {
       MockGenerator.thermalStress = !MockGenerator.thermalStress;
       document.getElementById('btnStress').classList.toggle('warn-active', MockGenerator.thermalStress);
-      renderOverview(MockGenerator.nextOverviewTick());
+      renderOverview(MockGenerator.nextOverviewTick(), true);
     }
 
     let activeDashScale = 1;
@@ -3352,6 +3702,9 @@
     (function bootstrap() {
       console.assert(formatRate(1572864) === '1.50 MB/s', '速率换算自检失败');
       console.assert(tempLevelClass(78) === 'temp-hot', '温度分级自检失败');
+      console.assert(extractOtp('[12:34] 订单 1234，验证码为 K09a75') === 'K09a75', '验证码优先级自检失败');
+      console.assert(extractOtp('2026-12-28 12:34') === '', '短信日期过滤自检失败');
+      console.assert(normalizeBattery({ status: 'Not charging', pct: 45 }).bypassActive, '旁路兼容性自检失败');
       console.assert(typeof LucyLiveSceneEngine.init === 'function', 'WE 粒子引擎初始化异常');
 
       try {
