@@ -767,21 +767,21 @@ class MetricsCollector:
     @staticmethod
     def _custom_and_sms() -> tuple[list, list]:
         custom, sms = [], []
-        src_custom = STATE_CUSTOM_JSON if STATE_CUSTOM_JSON.is_file() else ETC_CUSTOM_JSON
-        if src_custom.is_file():
-            try:
+        try:
+            src_custom = STATE_CUSTOM_JSON if STATE_CUSTOM_JSON.is_file() else ETC_CUSTOM_JSON
+            if src_custom.is_file():
                 data = json.loads(src_custom.read_text(encoding="utf-8"))
                 if isinstance(data, list):
                     custom = data[:32]
-            except Exception:
-                pass
-        if SMS_INBOX.is_file():
-            try:
+        except Exception:
+            pass
+        try:
+            if SMS_INBOX.is_file():
                 data = json.loads(SMS_INBOX.read_text(encoding="utf-8"))
                 if isinstance(data, list):
                     sms = data[:5]
-            except Exception:
-                pass
+        except Exception:
+            pass
         return custom, sms
 
     def _encode_snapshots_unlocked(self, snap: dict) -> None:
