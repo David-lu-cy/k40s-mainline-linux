@@ -1,0 +1,27 @@
+{
+  "exec-opts": [
+    "native.cgroupdriver=systemd"
+  ],
+  "storage-driver": "overlay2",
+  "log-driver": "local",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "live-restore": true,
+  "userland-proxy": false,
+  "bip": "172.17.0.1/24",
+  "default-address-pools": [
+    {
+      "base": "172.28.0.0/14",
+      "size": 24
+    }
+  ],
+  "default-ulimits": {
+    "nofile": {
+      "Name": "nofile",
+      "Soft": 65536,
+      "Hard": 65536
+    }
+  }
+}

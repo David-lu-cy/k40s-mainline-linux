@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+  <menu id="root-menu" label="K40S Wayland">
+    <item label="终端 (Foot)">
+      <action name="Execute" command="foot" />
+    </item>
+    <item label="应用启动器 (Fuzzel)">
+      <action name="Execute" command="fuzzel" />
+    </item>
+    <item label="系统监控 (Btop)">
+      <action name="Execute" command="foot -T btop btop" />
+    </item>
+    <item label="OLED 仪表盘 (:8090)">
+      <action name="Execute" command="xdg-open http://127.0.0.1:8090" />
+    </item>
+    <separator />
+    <menu id="res-menu" label="虚拟屏幕分辨率">
+      <item label="1920x1080 (1080p)">
+        <action name="Execute" command="/usr/local/sbin/munch-desktop-launch.sh --set-mode 1920x1080@60Hz" />
+      </item>
+      <item label="1600x900 (900p)">
+        <action name="Execute" command="/usr/local/sbin/munch-desktop-launch.sh --set-mode 1600x900@60Hz" />
+      </item>
+      <item label="1280x720 (720p)">
+        <action name="Execute" command="/usr/local/sbin/munch-desktop-launch.sh --set-mode 1280x720@60Hz" />
+      </item>
+    </menu>
+  </menu>
+</openbox_menu>

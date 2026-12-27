@@ -17,6 +17,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -42,7 +43,7 @@ TFTP = _load_module("tqftpserv_v3", ROOT / "overlay" / "usr" / "local" / "sbin" 
 class PipelineV2SelfCheckTests(unittest.TestCase):
     def test_unix_lf_line_endings(self) -> None:
         checked = 0
-        for ext in ("*.sh", "*.py", "*.yml", "*.service", "*.conf", "*.rules", ".gitattributes"):
+        for ext in ("*.sh", "*.py", "*.yml", "*.service", "*.conf", "*.rules", "*.json", "*.xml", ".gitattributes"):
             for path in ROOT.rglob(ext):
                 if ".git" in path.parts:
                     continue
@@ -53,6 +54,7 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
     def test_python_scripts_ast_valid(self) -> None:
         for py in [
             ROOT / "overlay" / "usr" / "local" / "bin" / "munch-dashboard.py",
+            ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-docker-stats.py",
             ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-modem-daemon.py",
             ROOT / "overlay" / "usr" / "local" / "sbin" / "tqftpserv-v3",
             ROOT / "scripts" / "pack_local_firmware.py",
@@ -103,6 +105,7 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
 
     def test_dashboard_auth_dom_safety_and_single_thread_cache(self) -> None:
         self.assertNotIn("innerHTML", DASH.HTML_PAGE)
+        self.assertIn("oledDashboard", DASH.HTML_PAGE)
         with tempfile.TemporaryDirectory() as td:
             old_custom, old_inbox = DASH.STATE_CUSTOM_JSON, DASH.SMS_INBOX
             try:
@@ -130,8 +133,18 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
                         with urllib.request.urlopen(f"{url}/api/stats", timeout=3) as resp:
                             data = json.loads(resp.read().decode("utf-8"))
                             self.assertEqual(len(data["sms"]), 1)
+                            self.assertIn("gpu", data)
+                            self.assertIn("net_details", data)
                     self.assertEqual(collector.prev_cpu, cpu_snap)
                     self.assertEqual(collector.prev_net, net_snap)
+
+                    with urllib.request.urlopen(f"{url}/?kiosk=1", timeout=3) as resp:
+                        html_body = resp.read().decode("utf-8")
+                        self.assertIn("oledDashboard", html_body)
+
+                    with self.assertRaises(urllib.error.HTTPError) as static_ctx:
+                        urllib.request.urlopen(f"{url}/static/../etc/passwd", timeout=3)
+                    self.assertEqual(static_ctx.exception.code, 404)
 
                     # Untrusted origin must not receive SMS inbox contents
                     untrusted = urllib.request.Request(
@@ -260,6 +273,116 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
         nft = (ROOT / "overlay" / "etc" / "nftables.conf").read_text(encoding="utf-8")
         self.assertNotIn("10.0.0.0/8", nft)
         self.assertTrue((ROOT / "LICENSE").is_file())
+
+    def test_remote_desktop_service_firewall_and_launcher(self) -> None:
+        svc = (ROOT / "overlay" / "etc" / "systemd" / "system" / "munch-desktop.service").read_text(encoding="utf-8")
+        self.assertIn("XDG_RUNTIME_DIR=/run/munch-desktop", svc)
+        self.assertNotIn("/dev/tty7", svc)
+        self.assertNotIn("/run/munch-kiosk", svc)
+
+        launcher = (ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-desktop-launch.sh").read_text(encoding="utf-8")
+        self.assertIn("WLR_BACKENDS=headless", launcher)
+        self.assertIn("umask 077", launcher)
+        self.assertIn('ADDR="127.0.0.1"', launcher)
+        self.assertIn("enable_auth=true", launcher)
+
+        for xml_name in ("menu.xml", "rc.xml"):
+            xml_path = ROOT / "overlay" / "etc" / "munch-desktop" / "labwc" / xml_name
+            ET.parse(xml_path)
+
+        nft = (ROOT / "overlay" / "etc" / "nftables.conf").read_text(encoding="utf-8")
+        self.assertIn("policy drop;", nft)
+        self.assertIn('iifname "tailscale0" tcp dport { 22, 5900, 8090 } accept', nft)
+        self.assertIn('iifname "wg*" tcp dport { 22, 5900, 8090 } accept', nft)
+        self.assertNotIn("rmnet_data0", nft)
+        self.assertNotIn("wlan0", nft)
+
+        setup_sh = (ROOT / "scripts" / "setup_remote_desktop.sh").read_text(encoding="utf-8")
+        self.assertIn("labwc", setup_sh)
+        self.assertIn("wayvnc", setup_sh)
+        self.assertIn("nft -c -f", setup_sh)
+
+    def test_docker_ce_kernel_firewall_and_low_priv_snapshot(self) -> None:
+        ksrc = (ROOT / "scripts" / "resolve_kernel_source.sh").read_text(encoding="utf-8")
+        self.assertIn("--disable CMDLINE_FORCE", ksrc)
+        self.assertIn("--enable TUN", ksrc)
+        self.assertNotIn("--module TUN", ksrc)
+        for sym in (
+            "IKCONFIG_PROC",
+            "CHECKPOINT_RESTORE",
+            "IO_URING",
+            "BINFMT_MISC",
+            "SECCOMP_FILTER",
+            "SECURITY_APPARMOR",
+            "CFS_BANDWIDTH",
+            "BLK_CGROUP",
+            "BLK_DEV_THROTTLING",
+            "CGROUP_NET_PRIO",
+            "NET_CLS_CGROUP",
+            "OVERLAY_FS",
+            "FUSE_PASSTHROUGH",
+            "BTRFS_FS",
+            "BLK_DEV_DM",
+            "DM_THIN_PROVISIONING",
+            "DM_CRYPT",
+            "EXFAT_FS",
+            "NTFS3_FS",
+            "CIFS",
+            "NFS_FS",
+            "NFSV4",
+            "WIREGUARD",
+            "NF_TABLES_NETDEV",
+            "NFT_FWD_NETDEV",
+            "NFT_REDIR",
+            "NFT_TPROXY",
+            "NFT_SOCKET",
+            "NETFILTER_XT_NAT",
+            "NETFILTER_XT_TARGET_TPROXY",
+            "NETFILTER_XT_MATCH_SOCKET",
+            "IP_SET",
+            "IP_NF_FILTER",
+            "IP_NF_NAT",
+            "MACVLAN",
+            "IPVLAN",
+            "INET_DIAG",
+            "UNIX_DIAG",
+            "NETLINK_DIAG",
+            "PACKET_DIAG",
+        ):
+            self.assertIn(sym, ksrc)
+
+        uefi_sh = (ROOT / "scripts" / "build_uefi_and_efi_super.sh").read_text(encoding="utf-8")
+        self.assertIn("cgroup_no_v1=all", uefi_sh)
+        self.assertIn("regulator_ignore_unused", uefi_sh)
+        self.assertIn("irqchip.gicv3_pseudo_nmi=1", uefi_sh)
+
+        nft = (ROOT / "overlay" / "etc" / "nftables.conf").read_text(encoding="utf-8")
+        self.assertNotIn("flush ruleset", nft)
+        self.assertIn("delete table inet filter", nft)
+        self.assertIn("tcp flags syn / syn,rst tcp option maxseg size set rt mtu", nft)
+        self.assertIn('iifname "docker0" accept', nft)
+        self.assertIn('iifname "br-*" accept', nft)
+
+        svc = (ROOT / "overlay" / "etc" / "systemd" / "system" / "munch-dashboard.service").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("docker", svc)
+
+        with tempfile.TemporaryDirectory() as td:
+            old_snap = DASH.DOCKER_STATUS_JSON
+            try:
+                snap = Path(td) / "containers.json"
+                snap.write_text(
+                    json.dumps([{"name": "mosdns", "image": "irinesistiana/mosdns:v5", "status": "Up 3d"}]),
+                    encoding="utf-8",
+                )
+                DASH.DOCKER_STATUS_JSON = snap
+                self.assertEqual(
+                    DASH.MetricsCollector._docker(),
+                    [{"name": "mosdns", "image": "irinesistiana/mosdns:v5", "status": "Up 3d"}],
+                )
+            finally:
+                DASH.DOCKER_STATUS_JSON = old_snap
 
 
 if __name__ == "__main__":

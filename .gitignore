@@ -3,3 +3,4 @@ __pycache__/
 build/
 munch-fw/
 munch-firmware-out/
+overlay/usr/share/munch-dashboard/wallpaper.*

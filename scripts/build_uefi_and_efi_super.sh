@@ -93,28 +93,28 @@ menuentry "Redmi K40S Mainline Linux 7.4 (224GB UFS Native)" {
     search --no-floppy --label MUNCHEFI --set=root
     echo "Loading K40S mainline Device Tree & Linux 7.4 kernel..."
     devicetree /boot/sm8250-xiaomi-munch.dtb
-    linux /boot/Image console=tty0 earlycon clk_ignore_unused pd_ignore_unused transparent_hugepage=madvise root=LABEL=LINUX_ROOT rootwait rw
+    linux /boot/Image console=tty0 earlycon clk_ignore_unused pd_ignore_unused regulator_ignore_unused irqchip.gicv3_pseudo_nmi=1 cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1 transparent_hugepage=madvise root=LABEL=LINUX_ROOT rootwait rw
     initrd /boot/initramfs.cpio.gz
 }
 
 menuentry "Redmi K40S Mainline Linux 7.4 (Power-Managed Domains Test)" {
     search --no-floppy --label MUNCHEFI --set=root
     devicetree /boot/sm8250-xiaomi-munch.dtb
-    linux /boot/Image console=tty0 transparent_hugepage=madvise root=LABEL=LINUX_ROOT rootwait rw
+    linux /boot/Image console=tty0 irqchip.gicv3_pseudo_nmi=1 cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1 transparent_hugepage=madvise root=LABEL=LINUX_ROOT rootwait rw
     initrd /boot/initramfs.cpio.gz
 }
 
 menuentry "Redmi K40S Mainline Linux 7.4 (USB-C Host / OTG Mode)" {
     search --no-floppy --label MUNCHEFI --set=root
     devicetree /boot/sm8250-xiaomi-munch-host.dtb
-    linux /boot/Image console=tty0 earlycon clk_ignore_unused pd_ignore_unused transparent_hugepage=madvise root=LABEL=LINUX_ROOT rootwait rw
+    linux /boot/Image console=tty0 earlycon clk_ignore_unused pd_ignore_unused regulator_ignore_unused irqchip.gicv3_pseudo_nmi=1 cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1 transparent_hugepage=madvise root=LABEL=LINUX_ROOT rootwait rw
     initrd /boot/initramfs.cpio.gz
 }
 
 menuentry "Redmi K40S USB Rescue Shell (172.16.42.1:23)" {
     search --no-floppy --label MUNCHEFI --set=root
     devicetree /boot/sm8250-xiaomi-munch.dtb
-    linux /boot/Image console=tty0 earlycon clk_ignore_unused pd_ignore_unused munch.rescue=1
+    linux /boot/Image console=tty0 earlycon clk_ignore_unused pd_ignore_unused regulator_ignore_unused irqchip.gicv3_pseudo_nmi=1 munch.rescue=1
     initrd /boot/initramfs.cpio.gz
 }
 EOF

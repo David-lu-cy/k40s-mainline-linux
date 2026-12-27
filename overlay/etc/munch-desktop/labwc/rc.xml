@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<labwc_config>
+  <theme>
+    <font place="ActiveWindow">
+      <name>Noto Sans CJK SC</name>
+      <size>10</size>
+    </font>
+    <font place="InactiveWindow">
+      <name>Noto Sans CJK SC</name>
+      <size>10</size>
+    </font>
+    <font place="MenuItem">
+      <name>Noto Sans CJK SC</name>
+      <size>10</size>
+    </font>
+    <font place="OnScreenDisplay">
+      <name>Noto Sans CJK SC</name>
+      <size>10</size>
+    </font>
+  </theme>
+  <keyboard>
+    <default />
+    <keybind key="W-Return">
+      <action name="Execute" command="foot" />
+    </keybind>
+    <keybind key="W-d">
+      <action name="Execute" command="fuzzel" />
+    </keybind>
+    <keybind key="A-F2">
+      <action name="Execute" command="fuzzel" />
+    </keybind>
+  </keyboard>
+</labwc_config>

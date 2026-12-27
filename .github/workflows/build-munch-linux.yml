@@ -16,16 +16,22 @@ on:
   workflow_dispatch:
     inputs:
       ui_mode:
-        description: "系统形态 (dashboard-a=极简Wayland触控防烧屏仪表盘+服务器, headless-server=纯无头服务器)"
+        description: "系统形态 (dashboard-a=触控防烧屏仪表盘+无头Wayland远程桌面, remote-desktop=仅无头Wayland远程桌面, headless-server=纯无头服务器)"
         required: true
         default: "dashboard-a"
         type: choice
         options:
           - dashboard-a
+          - remote-desktop
           - headless-server
       build_rootfs:
         description: "是否同时构建全盘 userdata 根文件系统镜像"
         required: true
+        default: true
+        type: boolean
+      enable_docker:
+        description: "是否在 Rootfs 中预装官方 Docker CE 及 K40S 容器优化套件"
+        required: false
         default: true
         type: boolean
       kernel_tag:
@@ -186,6 +192,8 @@ jobs:
             binutils-aarch64-linux-gnu debootstrap debian-archive-keyring zstd
 
       - name: Compile pinned SDX55M modem tools & debootstrap base tree
+        env:
+          ENABLE_DOCKER: ${{ inputs.enable_docker == false && '0' || '1' }}
         run: |
           chmod +x scripts/*.sh
           ./scripts/build_modem_tools.sh build/modem-bins

@@ -1,8 +1,10 @@
 #!/bin/sh
 set -eu
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/munch-kiosk}"
+export LIBSEAT_BACKEND="${LIBSEAT_BACKEND:-seatd}"
 export WLR_LIBINPUT_NO_DEVICES=1
 export WLR_NO_HARDWARE_CURSORS=1
+export WEBKIT_DISABLE_DMABUF_RENDERER="${MUNCH_WEBKIT_DISABLE_DMABUF:-1}"
 
 # Wait up to 12s for Adreno 650 hardware render node (after msm replaces simpledrm)
 i=0
@@ -14,6 +16,7 @@ done
 if [ ! -e /dev/dri/renderD128 ]; then
   export WLR_RENDERER=pixman
   export LIBGL_ALWAYS_SOFTWARE=1
+  export WEBKIT_DISABLE_COMPOSITING_MODE=1
 fi
 
 # Wait up to 15s for local dashboard HTTP server (:8090)
@@ -70,10 +73,11 @@ if command -v wlr-randr >/dev/null 2>&1; then
     done
   ) &
 fi
+KIOSK_URL="http://127.0.0.1:8090/?kiosk=1"
 if command -v cog >/dev/null 2>&1; then
-  exec cog --platform=wl http://127.0.0.1:8090 || exec cog --platform=wayland http://127.0.0.1:8090 || exec cog http://127.0.0.1:8090
+  cog --platform=wl "$KIOSK_URL" || cog --platform=wayland "$KIOSK_URL" || exec cog "$KIOSK_URL"
 elif command -v chromium >/dev/null 2>&1; then
-  exec chromium --kiosk --noerrdialogs --disable-infobars --ozone-platform=wayland http://127.0.0.1:8090
+  exec chromium --kiosk --noerrdialogs --disable-infobars --ozone-platform=wayland "$KIOSK_URL"
 fi
 '
 
