@@ -329,7 +329,7 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
             "NTFS3_FS",
             "CIFS",
             "NFS_FS",
-            "NFSV4",
+            "NFS_V4",
             "WIREGUARD",
             "NF_TABLES_NETDEV",
             "NFT_FWD_NETDEV",
