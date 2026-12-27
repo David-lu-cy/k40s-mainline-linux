@@ -218,6 +218,7 @@ CFG="$LINUX_DIR/scripts/config"
   --module IP_SET_HASH_NETPORT \
   --module IP_SET_LIST_SET \
   --module NETFILTER_XTABLES \
+  --enable NETFILTER_XTABLES_LEGACY \
   --module NETFILTER_XT_MARK \
   --module NETFILTER_XT_CONNMARK \
   --module NETFILTER_XT_SET \
@@ -253,12 +254,14 @@ CFG="$LINUX_DIR/scripts/config"
   --module NETFILTER_XT_MATCH_STATISTIC \
   --module NETFILTER_XT_MATCH_TIME \
   --module IP_NF_IPTABLES \
+  --module IP_NF_IPTABLES_LEGACY \
   --module IP_NF_FILTER \
   --module IP_NF_NAT \
   --module IP_NF_MANGLE \
   --module IP_NF_RAW \
   --module IP_NF_TARGET_REJECT \
   --module IP6_NF_IPTABLES \
+  --module IP6_NF_IPTABLES_LEGACY \
   --module IP6_NF_FILTER \
   --module IP6_NF_NAT \
   --module IP6_NF_MANGLE \
