@@ -1,0 +1,190 @@
+From 2985e143f17ff94489fa4a76b0dfccdca9e43a62 Mon Sep 17 00:00:00 2001
+From: Munch Linux <munch@localhost>
+Date: Mon, 28 Dec 2026 14:10:41 +0800
+Subject: [PATCH] power: supply: qcom_smbx: support SMB5 charging disable
+ bypass
+
+Use the software enable command to inhibit battery charging without
+suspending USB input. Serialize status requests with temperature
+updates so a new charge limit cannot undo a user inhibit. Keep thermal
+inhibits in effect when charging is requested again.
+---
+ drivers/power/supply/qcom_smbx.c | 74 ++++++++++++++++++++++++++++++--
+ 1 file changed, 71 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index 4e6820c..765ea5c 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -17,6 +17,7 @@
+ #include <linux/kernel.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_wakeirq.h>
+ #include <linux/of.h>
+@@ -485,6 +486,8 @@ enum smb_detect_state {
+  * @detect_tries:	Attempts made in the current step
+  * @removed:		The charger was unplugged since the last run of @detect_work
+  * @usb_released:	The USB controller was told to release the data lines
++ * @charge_lock:		Serialize SMB5 charge requests and temperature updates
++ * @user_charging_disabled:	Keep the battery off the USB input power path
+  * @temp_zone:		Index of the temperature zone in use, or negative
+  * @fcc_max_ua:		Battery charge current limit
+  * @fv_max_uv:		Battery float voltage, 0 if unknown
+@@ -520,6 +523,8 @@ struct smb_chip {
+ 	int detect_tries;
+ 	bool removed;
+ 	bool usb_released;
++	struct mutex charge_lock;
++	bool user_charging_disabled;
+ 	int temp_zone;
+ 	unsigned int fcc_max_ua;
+ 	unsigned int fv_max_uv;
+@@ -696,6 +701,11 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
+ 		return rc;
+ 	}
+ 
++	if (chip->gen == SMB5 && READ_ONCE(chip->user_charging_disabled)) {
++		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		return 0;
++	}
++
+ 	rc = regmap_read(chip->regmap,
+ 			 chip->base + BATTERY_CHARGER_STATUS_1, &stat);
+ 	if (rc < 0) {
+@@ -916,7 +926,8 @@ static bool smb5_update_temp_zone(struct smb_chip *chip)
+ 		rc = regmap_update_bits(chip->regmap,
+ 					chip->base + CHARGING_ENABLE_CMD,
+ 					CHARGING_ENABLE_CMD_BIT,
+-					zone->fcc_ua ? CHARGING_ENABLE_CMD_BIT : 0);
++					(zone->fcc_ua && !READ_ONCE(chip->user_charging_disabled)) ?
++					CHARGING_ENABLE_CMD_BIT : 0);
+ 	if (rc) {
+ 		dev_err(chip->dev, "could not set the charge limits: %d\n", rc);
+ 		return false;
+@@ -1001,13 +1012,17 @@ static void smb5_detect_work(struct work_struct *work)
+ 		smb5_set_input_current(chip, SDP_CURRENT_UA);
+ 		chip->detect_state = SMB_DETECT_START;
+ 		chip->detect_tries = 0;
++		mutex_lock(&chip->charge_lock);
+ 		chip->temp_zone = -1;
++		mutex_unlock(&chip->charge_lock);
+ 		power_supply_changed(chip->chg_psy);
+ 		if (!smb_usb_present(chip))
+ 			return;
+ 	}
+ 
++	mutex_lock(&chip->charge_lock);
+ 	monitored = smb5_update_temp_zone(chip);
++	mutex_unlock(&chip->charge_lock);
+ 
+ 	if (chip->detect_state == SMB_DETECT_DONE) {
+ 		smb5_detect_next(chip, SMB_DETECT_DONE, MONITOR_INTERVAL_MS);
+@@ -1085,8 +1100,6 @@ static int smb5_init_detect(struct smb_chip *chip)
+ {
+ 	int rc;
+ 
+-	chip->temp_zone = -1;
+-
+ 	chip->edev = devm_extcon_dev_allocate(chip->dev, smb_extcon_cables);
+ 	if (IS_ERR(chip->edev))
+ 		return PTR_ERR(chip->edev);
+@@ -1261,6 +1274,51 @@ static int smb_get_property(struct power_supply *psy,
+ 	}
+ }
+ 
++static int smb5_set_status(struct smb_chip *chip, int status)
++{
++	bool disabled;
++	int rc;
++
++	if (status != POWER_SUPPLY_STATUS_NOT_CHARGING && status != 0 &&
++	    status != POWER_SUPPLY_STATUS_CHARGING)
++		return -EINVAL;
++
++	mutex_lock(&chip->charge_lock);
++	disabled = chip->user_charging_disabled;
++	if (status == POWER_SUPPLY_STATUS_CHARGING) {
++		WRITE_ONCE(chip->user_charging_disabled, false);
++		rc = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++					USBIN_SUSPEND_BIT, 0);
++		if (!rc && (!chip->has_gauge || chip->temp_zone < 0 ||
++			    smb5_temp_zones[chip->temp_zone].fcc_ua > 0))
++			rc = regmap_update_bits(chip->regmap,
++						chip->base + CHARGING_ENABLE_CMD,
++						CHARGING_ENABLE_CMD_BIT,
++						CHARGING_ENABLE_CMD_BIT);
++		if (rc)
++			WRITE_ONCE(chip->user_charging_disabled, disabled);
++	} else {
++		/* Stop battery charging while keeping USBIN online for VSYS. */
++		WRITE_ONCE(chip->user_charging_disabled, true);
++		rc = regmap_update_bits(chip->regmap,
++					chip->base + CHARGING_ENABLE_CMD,
++					CHARGING_ENABLE_CMD_BIT, 0);
++		if (rc)
++			WRITE_ONCE(chip->user_charging_disabled, disabled);
++		else
++			rc = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++						USBIN_SUSPEND_BIT, 0);
++	}
++
++	if (!rc) {
++		power_supply_changed(chip->chg_psy);
++		if (chip->gauge)
++			power_supply_changed(chip->gauge);
++	}
++	mutex_unlock(&chip->charge_lock);
++	return rc;
++}
++
+ static int smb_set_property(struct power_supply *psy,
+ 			     enum power_supply_property psp,
+ 			     const union power_supply_propval *val)
+@@ -1269,6 +1327,8 @@ static int smb_set_property(struct power_supply *psy,
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
++		if (chip->gen == SMB5)
++			return smb5_set_status(chip, val->intval);
+ 		return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
+ 					  USBIN_SUSPEND_BIT, !val->intval);
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+@@ -1523,6 +1583,10 @@ static const struct power_supply_desc smb_psy_desc = {
+ 
+ /* Init sequence derived from vendor downstream driver */
+ static const struct smb_init_register smb5_init_seq[] = {
++	/* Select software charging-enable control via CHARGING_ENABLE_CMD (0x42) */
++	{ .addr = CHGR_CFG2,
++	  .mask = CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT,
++	  .val = 0 },
+ 	/*
+ 	 * TCPM owns the separate Type-C peripheral. This register only
+ 	 * controls how the charger's USBIN peripheral starts BC1.2 detection.
+@@ -1832,6 +1896,8 @@ static int smb_probe(struct platform_device *pdev)
+ 		return dev_err_probe(chip->dev, -ENODEV,
+ 				     "missing match data\n");
+ 
++	chip->temp_zone = -1;
++	mutex_init(&chip->charge_lock);
+ 	chip->gen = match_data->gen;
+ 	chip->match_data = match_data;
+ 	chip->icl_max_ua = match_data->icl_max_ua;
+@@ -1959,10 +2025,12 @@ static int smb_suspend(struct device *dev)
+ 
+ 	if (chip->has_gauge) {
+ 		cancel_delayed_work_sync(&chip->detect_work);
++		mutex_lock(&chip->charge_lock);
+ 		if (chip->temp_zone < 0 ||
+ 		    smb5_temp_zones[chip->temp_zone].fcc_ua > FCC_UNMONITORED_UA)
+ 			smb5_set_charge_current(chip, FCC_UNMONITORED_UA);
+ 		chip->temp_zone = -1;
++		mutex_unlock(&chip->charge_lock);
+ 	}
+ 
+ 	return 0;
+-- 
+2.56.0.windows.4
+

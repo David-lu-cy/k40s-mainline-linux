@@ -18,6 +18,7 @@ import ctypes
 import http.client
 import json
 import os
+import re
 import select
 import socket
 import struct
@@ -712,6 +713,36 @@ def post_webhook(
     return False
 
 
+class DataStallDetector:
+    """Count consecutive sampling intervals without RX, starting with traffic."""
+
+    def __init__(self) -> None:
+        self.previous: tuple[float, int, int] | None = None
+        self.start = 0.0
+        self.intervals = self.sent = 0
+
+    def sample(self, now: float, tx: int, rx: int) -> bool:
+        prev = self.previous
+        self.previous = now, tx, rx
+        if not prev or now <= prev[0] or tx < prev[1] or rx != prev[2]:
+            self.intervals = self.sent = 0
+            return False
+        if not self.sent:
+            if tx == prev[1]:
+                return False
+            self.start = prev[0]
+        self.intervals += 1
+        self.sent += tx - prev[1]
+        return self.intervals >= 3 and now - self.start >= 90 and self.sent >= 12
+
+
+def no_sim(node: int) -> bool:
+    # A timeout or an unknown slot state is not evidence of an absent SIM.
+    rc, out = run_cmd(["qmicli", "-p", "-d", f"qrtr://{node}", "--uim-get-slot-status"], timeout=2)
+    slots = re.findall(r"card status:\s*'?(\w+)", out.lower())
+    return rc == 0 and bool(slots) and all(slot == "absent" for slot in slots)
+
+
 class ModemDaemon:
     def __init__(
         self, apn: str, mtu: int, mux_id: int = 8, debug_pdu: bool = False,
@@ -741,7 +772,12 @@ class ModemDaemon:
         self.inbox: list[dict] = []
         self.concat_buf: dict[tuple[str, int, int], dict[int, str]] = {}
         self.last_poll = 0.0
-        self.last_status_ts = 0.0
+        self.last_status_ts = -STATUS_UPDATE_INTERVAL_SEC
+        self.next_sim_check = 0.0
+        self.sim_absent = False
+        self.stall = DataStallDetector()
+        self.next_sample = 0.0
+        self.registered = False
         self.last_v6_try = 0.0
         self.v6_backoff = 15.0
         self.last_wms_try = 0.0
@@ -1005,7 +1041,7 @@ class ModemDaemon:
         if self.wms_fd >= 0:
             return
         now = time.monotonic()
-        if now - self.last_wms_try < 5.0:
+        if self.sim_absent or now - self.last_wms_try < 5.0:
             return
         self.last_wms_try = now
         target = self.rt.lookup(SVC_WMS, timeout=2.0)
@@ -1201,8 +1237,40 @@ class ModemDaemon:
         except OSError:
             pass
 
+    def _check_data_path(self, now: float) -> None:
+        if now < self.next_sample:
+            return
+        self.next_sample = now + 30
+        iface = self.v6_bearer["ifname"] if self.v6_bearer else "rmnet_data0"
+        stats = Path("/sys/class/net") / iface / "statistics"
+        try:
+            tx = int((stats / "tx_packets").read_text())
+            rx = int((stats / "rx_packets").read_text())
+        except (OSError, ValueError):
+            self.stall = DataStallDetector()
+            return
+        if not self.stall.sample(now, tx, rx):
+            return
+        log(f"WARNING: {iface} data stall (TX without RX for >=90s), redialing WDS")
+        self.stall = DataStallDetector()
+        if self.v6_bearer:
+            close_wds_bearer(self.rt, self.v6_bearer)
+            self.v6_bearer = None
+        # sdx55-qmi owns IPv4. Ask its loop to reconnect without restarting IMS/WMS.
+        rc, _ = run_cmd(["systemctl", "--no-block", "reload", "munch-modem.service"])
+        if rc:
+            log("IPv4 reconnect request failed")
+        self.last_v6_try = now - 15
+        self.v6_backoff = 15.0
+
     def _tick_network_and_ipv6(self) -> None:
         now = time.monotonic()
+        if self.sim_absent and now < self.next_sim_check:
+            return
+        if self.v6_bearer or self.registered:
+            self._check_data_path(now)
+        if now - self.last_status_ts < 2.0:
+            return
         need_status = (now - self.last_status_ts) >= STATUS_UPDATE_INTERVAL_SEC
         need_v6 = self.v6_bearer is None and (now - self.last_v6_try) >= self.v6_backoff
         if not need_status and not need_v6:
@@ -1210,6 +1278,16 @@ class ModemDaemon:
 
         nas_info = self._query_nas_status()
         self.last_status_ts = now
+        self.registered = bool(nas_info.get("registered"))
+        if self.registered:
+            self.sim_absent = False
+        elif now >= self.next_sim_check:
+            self.next_sim_check = now + 30.0
+            self.sim_absent = no_sim(self.nas_target[0] if self.nas_target else 3)
+            if self.sim_absent:
+                nas_info["summary"] = "未插 SIM 卡 (待机)"
+        if not self.registered and not self.v6_bearer:
+            self.stall = DataStallDetector()
         self._publish_status_json(nas_info)
 
         if nas_info.get("is_5gnr") and not self.smma_retriggered:
@@ -1237,6 +1315,7 @@ class ModemDaemon:
         self.v6_backoff = 15.0 if self.v6_bearer else min(120.0, self.v6_backoff * 2)
         if self.v6_bearer:
             self._publish_status_json(nas_info)
+            self._check_data_path(now)
 
     def _handle_wds_ind(self, bearer: dict, is_v6: bool, local_id: int = -1) -> None:
         rec = self.rt.recvfrom(bearer["fd"], 4096)
@@ -1259,6 +1338,7 @@ class ModemDaemon:
                 close_wds_bearer(self.rt, bearer)
                 if is_v6:
                     self.v6_bearer = None
+                    self.stall = DataStallDetector()
                 elif local_id in self.ims_conns:
                     self.ims_conns.pop(local_id, None)
                     ind_tlvs = encode_imsd_changed_ind(

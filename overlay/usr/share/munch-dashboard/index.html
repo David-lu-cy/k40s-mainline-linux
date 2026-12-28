@@ -314,7 +314,7 @@
       pointer-events: none;
     }
 
-    /* ==================== 左侧窄图标导航栏（4 视图：时钟 / 总览 / 容器 / 网络） ==================== */
+    /* ==================== 左侧窄图标导航栏 ==================== */
     .nav-rail {
       width: 52px;
       flex-shrink: 0;
@@ -456,11 +456,6 @@
       display: flex;
       flex-direction: column;
       gap: 8px;
-    }
-
-    /* 时钟页隐藏常规顶部状态栏，让满月与夜空完整呈现 */
-    .oled-dashboard[data-active-tab="clock"] .topbar {
-      display: none;
     }
 
     .topbar {
@@ -1285,8 +1280,8 @@
       position: relative;
       user-select: none;
     }
-    .oled-dashboard[data-hole="left"] { --safe: max(30px, env(safe-area-inset-left)); }
-    .oled-dashboard[data-hole="right"] { --safe: max(30px, env(safe-area-inset-right)); }
+    .oled-dashboard[data-hole="left"] { --safe: max(var(--hole-width, 30px), env(safe-area-inset-left)); }
+    .oled-dashboard[data-hole="right"] { --safe: max(var(--hole-width, 30px), env(safe-area-inset-right)); }
     .oled-dashboard::after {
       content: "";
       position: absolute;
@@ -1328,13 +1323,13 @@
       justify-content: center;
     }
     .nav-rail {
-      flex: 0 0 54px;
+      flex: 0 0 52px;
       background-color: rgba(28,28,30,.8);
       justify-content: space-between;
-      padding: 5px;
+      padding: 4px;
     }
-    .nav-top { gap: 3px; }
-    .conn-dot-wrap { height: 16px; }
+    .nav-top, .nav-bottom { gap: 2px; flex-shrink: 0; }
+    .conn-dot-wrap { height: 12px; }
     .pulse-dot, .status-dot, .debian-dot {
       display: inline-block;
       width: 6px;
@@ -1346,7 +1341,7 @@
     .nav-btn, .mini-tool-btn {
       position: relative;
       width: 42px;
-      height: 48px;
+      height: 43px;
       gap: 2px;
       font-size: 10px;
       font-weight: 500;
@@ -1376,7 +1371,7 @@
       color: var(--mint);
     }
     .nav-bottom { padding-top: 5px; border-top: 1px solid var(--mv-edge); }
-    .mini-tool-btn { height: 42px; }
+    .mini-tool-btn { height: 39px; }
     .mini-tool-btn svg { width: 17px; height: 17px; }
 
     /* 共享工具栏 */
@@ -1388,7 +1383,7 @@
       flex-direction: column;
       gap: 8px;
     }
-    .tab-page, [data-active-tab="clock"] .topbar { display: none; }
+    .tab-page { display: none; }
     .topbar, .topbar-left, .topbar-right, .host-tag, .capsule, .seg-group,
     .summary, .sub-header, .copy-hint {
       display: flex;
@@ -1589,6 +1584,282 @@
     @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
       .inbox-panel { background: var(--mv-bg-deep); }
     }
+
+    /* 伴侣与控制中心共用的深色材质 */
+    .workspace { position: relative; }
+    .hub-card, #control-center-popover, #controlToggle {
+      background: rgba(14,20,30,.74);
+      -webkit-backdrop-filter: blur(18px) saturate(155%);
+      backdrop-filter: blur(18px) saturate(155%);
+      border: 1px solid rgba(255,255,255,.09);
+      border-radius: 12px;
+      box-shadow: var(--elevation);
+      font-size: 12px;
+    }
+    .hub-row, .segments, #controlToggle, .transport, .control-tiles button, .focus-note strong {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    :is(#page-hub, #control-center-popover) h2 { font-size: 15px; font-weight: 620; }
+    :is(#page-hub, #control-center-popover, #controlToggle) svg {
+      width: 19px;
+      height: 19px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .segments {
+      background: rgba(255,255,255,.075);
+      border: 1px solid var(--mv-border);
+      border-radius: 12px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .segments button { flex: 1; height: 30px; color: var(--mv-text-secondary); font-weight: 550; }
+    .segments [aria-pressed="true"] {
+      background: rgba(255,255,255,.17);
+      box-shadow: inset 0 1px var(--mv-edge), 0 1px 2px rgba(0,0,0,.25);
+      color: var(--mv-text);
+    }
+    #page-hub.active {
+      display: grid;
+      grid-template-columns: minmax(0,.84fr) minmax(0,1fr) minmax(0,1.06fr);
+      grid-template-rows: minmax(0,1fr);
+    }
+    .hub-card { min-width: 0; min-height: 0; padding: 12px; display: flex; flex-direction: column; }
+    .profile-card, #eventList, #profileTags {
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      scroll-behavior: smooth;
+    }
+    .profile-card { gap: 9px; padding: 14px; overflow-wrap: anywhere; }
+    .identity { min-width: 0; }
+    #profileInitial {
+      flex: 0 0 46px;
+      height: 46px;
+      display: grid;
+      place-items: center;
+      position: relative;
+      color: #d3eaff;
+      background: rgba(79,149,232,.25);
+      border: 1px solid rgba(150,200,255,.24);
+      border-radius: 13px;
+      font: 600 29px Georgia, serif;
+      margin-right: 3px;
+    }
+    #profileInitial::after {
+      content: "";
+      position: absolute;
+      right: -2px;
+      bottom: -1px;
+      width: 9px;
+      height: 9px;
+      background: var(--green);
+      border-radius: 50%;
+      box-shadow: 0 0 0 2px #162432;
+      animation: online-ring 2.6s ease-in-out infinite alternate;
+    }
+    @keyframes online-ring { to { box-shadow: 0 0 0 2px #162432, 0 0 0 5px rgba(48,209,88,.19); } }
+    #profileName { font-size: 22px; letter-spacing: -.4px; }
+    #hubSync { color: var(--mint); font-size: 11px; }
+    #profileBadge, #profileTags span, #trackSource, .countdown {
+      background: var(--mv-border);
+      color: var(--mv-text-secondary);
+      padding: 3px 7px;
+      font-size: 10.5px;
+      border-radius: 10px;
+      width: fit-content;
+    }
+    #profileBadge, #trackSource { color: #abd6ff; background: rgba(67,150,248,.14); }
+    #profileBadge { text-wrap: balance; line-height: 1.45; padding: 4px 9px; }
+    #profileDetails:not([hidden]), .hub-form:not([hidden]) { display: flex; flex-direction: column; flex: 1; gap: 10px; }
+    #profileStatus { color: var(--mv-text-secondary); line-height: 1.5; }
+    .focus-note { background: rgba(255,255,255,.06); border-radius: 10px; padding: 9px 10px; line-height: 1.5; }
+    .focus-note strong { font-size: 11px; gap: 5px; color: var(--mint); margin-bottom: 4px; }
+    #page-hub .focus-note svg { width: 15px; height: 15px; }
+    #profileFocus { font-size: 13px; font-weight: 550; }
+    #profileTags { display: flex; flex-wrap: wrap; gap: 5px; max-height: 49px; }
+    #profileTags span { font-family: var(--mono); }
+    #editFocus, .hub-form button {
+      background-color: var(--mv-border);
+      margin-top: auto;
+      color: var(--blue);
+      font-weight: 550;
+      min-height: 35px;
+    }
+    .hub-form button { flex: 1; }
+    .hub-form [type="submit"] { background-color: rgba(10,132,255,.22); color: #c5e5ff; }
+    #editFocus:hover, .hub-form button:hover, #controlToggle:hover { background-color: rgba(95,150,220,.27); }
+    .hub-form label { color: var(--mv-text-secondary); }
+    .hub-form input {
+      display: block;
+      margin-top: 5px;
+      width: 100%;
+      min-width: 0;
+      height: 36px;
+      color-scheme: dark;
+      font: inherit;
+      color: var(--mv-text);
+      border: 1px solid var(--mv-edge);
+      border-radius: 8px;
+      padding: 0 8px;
+      background: rgba(0,0,0,.24);
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .hub-form input:focus-visible { outline: 1px solid var(--blue); }
+    .calendar-card { position: relative; padding: 6px 11px 9px; }
+    .calendar-card header { gap: 2px; flex: 0 0 34px; }
+    #monthTitle { margin-right: auto; font-size: 14px; }
+    .calendar-card header button, .event-delete { width: 32px; height: 32px; color: var(--blue); font-size: 21px; }
+    #monthToday { font-size: 12px; width: 38px; }
+    .weekdays, #monthGrid { display: grid; grid-template-columns: repeat(7,1fr); text-align: center; }
+    .weekdays { line-height: 19px; color: var(--mv-text-secondary); font-size: 11px; }
+    #monthGrid { flex: 0 0 139px; grid-auto-rows: 1fr; }
+    #monthGrid button { position: relative; font-size: 12px; }
+    #monthGrid span { display: inline-block; line-height: 21px; width: 21px; border-radius: 50%; }
+    #monthGrid [aria-current] span { background: #a1d4ff; color: #081a2f; font-weight: 700; }
+    #monthGrid [aria-pressed="true"] { background: rgba(63,148,255,.24); box-shadow: inset 0 0 0 1px var(--blue); }
+    #monthGrid .has-event::after {
+      content: "";
+      position: absolute;
+      width: 4px;
+      height: 4px;
+      left: calc(50% - 2px);
+      bottom: 0;
+      border-radius: 50%;
+      background: var(--mint);
+      box-shadow: 0 0 3px rgba(30,190,182,.45);
+    }
+    .agenda-head { border-top: 1px solid var(--mv-border); margin-top: 6px; }
+    .agenda-head h3 { font-size: 12px; }
+    #eventCount { margin: 0 auto 0 5px; color: var(--mv-text-secondary); }
+    #eventList { flex: 1; min-height: 0; }
+    .event-row { min-height: 38px; gap: 5px; }
+    .event-row + .event-row { border-top: 1px solid rgba(255,255,255,.06); }
+    .event-row div { flex: 1; }
+    .event-row small { display: block; font-size: 10px; color: var(--mv-text-secondary); }
+    .event-delete { color: var(--mv-text-secondary); font-size: 17px; }
+    .event-delete:hover { color: #ff958e; }
+    .countdown { color: var(--mint); }
+    .countdown.soon { color: #ffc36c; background: rgba(255,159,10,.13); }
+    .countdown.past, .agenda-empty { color: var(--mv-text-secondary); }
+    .agenda-empty { text-align: center; margin-top: 12px; }
+    #eventEditor { position: absolute; inset: 0; padding: 20px 15px; background: #16202c; border-radius: inherit; justify-content: center; gap: 17px; }
+    .music-card { padding: 11px 14px; }
+    .now-playing { margin: 13px 0; gap: 11px; }
+    .album {
+      flex: 0 0 49px;
+      height: 49px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      border-radius: 11px;
+      background: rgba(152,134,255,.22);
+      color: #cebeff;
+      border: 1px solid var(--mv-border);
+    }
+    [data-track="1"] .album { color: var(--mint); background: rgba(72,195,200,.18); }
+    [data-track="2"] .album { color: #ffdba8; background: rgba(255,169,83,.16); }
+    [data-track="focus"] .album { color: #ffaaa0; background: rgba(254,111,103,.18); }
+    .album i { width: 3px; height: 12px; border-radius: 3px; background: currentColor; }
+    .album i:nth-child(even) { height: 23px; animation-delay: -.35s; }
+    .album i:nth-child(3) { height: 30px; animation-delay: -.6s; }
+    .album i:nth-child(4) { animation-delay: -.1s; }
+    .playing .album i { animation-name: equalizer; animation-duration: .64s; animation-iteration-count: infinite; animation-direction: alternate; }
+    @keyframes equalizer { to { transform: scaleY(.32); } }
+    .track-info { min-width: 0; flex: 1; }
+    .track-info .hub-row { margin-top: 4px; gap: 5px; font-size: 11px; color: var(--mv-text-secondary); }
+    #trackSource { flex-shrink: 0; font-size: 10px; padding: 2px 5px; }
+    .timeline { overflow: hidden; border-radius: 4px; background: var(--mv-edge); height: 4px; }
+    #musicProgress { height: 100%; background: #a2d6ff; transform-origin: left; transform: scaleX(0); transition: transform .12s linear; }
+    .track-time { margin-top: 4px; justify-content: space-between; font-size: 11px; color: var(--mv-text-secondary); }
+    .transport { position: relative; justify-content: center; margin: 3px 0 9px; gap: 10px; }
+    .transport button { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; }
+    #page-hub .transport button:not(#synthSound) svg { fill: currentColor; stroke: none; width: 22px; height: 22px; }
+    #playTrack { background: #dcefff; color: #122335; }
+    #synthSound { position: absolute; right: -6px; color: var(--mv-text-secondary); }
+    #synthSound[aria-pressed="true"] { color: var(--blue); }
+    #synthSound[hidden] { display: none; }
+    #lyrics { flex: 1; min-height: 0; overflow: hidden; border-top: 1px solid var(--mv-border); position: relative; }
+    #lyrics p {
+      position: absolute;
+      top: 33.333%;
+      height: 33.333%;
+      width: 100%;
+      display: grid;
+      place-content: center;
+      text-align: center;
+      font-size: 15px;
+      font-weight: 560;
+      line-height: 1.22;
+      overflow-wrap: anywhere;
+      opacity: .53;
+      transform: translateY(var(--offset)) scale(.83);
+      transition: transform .36s ease, opacity .36s ease;
+    }
+    #lyrics span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    #lyrics .current { transform: none; opacity: 1; color: #e4f5ff; text-shadow: 0 0 7px rgba(111,196,255,.32); }
+
+    /* 顶栏与控制中心随舞台移动，翻转时立即切换安全边距。 */
+    #controlToggle { height: 34px; padding: 0 10px; color: #d5ebff; gap: 6px; font-size: 11px; }
+    #controlToggle svg { width: 17px; }
+    .topbar-left .meta-sep:nth-child(4), #topKernel { display: none; }
+    #topUptime { color: var(--mv-text-secondary); flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; }
+    .topbar-left .host-tag { flex-shrink: 0; max-width: 112px; }
+    [data-active-tab="clock"] .topbar {
+      position: absolute;
+      right: 0;
+      top: 0;
+      z-index: 1;
+      background: none;
+      box-shadow: none;
+      border: none;
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+    [data-active-tab="clock"] :is(.topbar-left, .topbar-right > :not(#controlToggle)), .zen-clock .topbar { display: none; }
+    [data-active-tab="clock"] .topbar-right { background: none; }
+    #controlLayer { padding-top: 56px; align-items: flex-start; }
+    #control-center-popover {
+      width: 370px;
+      padding: 0 12px 12px;
+      background: rgba(14,20,30,.87);
+      display: grid;
+      gap: 9px;
+      max-height: 100%;
+      overflow: auto;
+      overscroll-behavior: contain;
+    }
+    #control-center-popover header { height: 38px; padding-top: 6px; }
+    #controlNotice { margin-left: auto; color: var(--mv-text-secondary); font-size: 11px; }
+    .control-block, .control-tiles button { background: var(--mv-border); border-radius: 11px; padding: 9px 11px; }
+    .control-block .hub-row + .hub-row { margin-top: 8px; }
+    .control-block strong { font-weight: 550; margin-right: 5px; }
+    .control-block .segments, #brightness { flex: 1; }
+    #brightness { height: 38px; accent-color: #a7d5ff; cursor: pointer; }
+    #brightness::-webkit-slider-thumb { transform: scale(1.35); }
+    #brightnessValue { width: 34px; text-align: right; }
+    .control-tiles { display: grid; grid-template-columns: repeat(4,1fr); gap: 7px; }
+    .control-tiles button { flex-direction: column; gap: 6px; padding: 12px 0; }
+    .control-tiles button:hover { background: var(--mv-edge); }
+    .control-tiles [aria-pressed="true"] { color: #aad8ff; background: rgba(10,132,255,.25); }
+    .control-tiles :disabled { cursor: default; opacity: .4; }
+    #sleepNow svg { color: #ffa398; }
+    @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+      #control-center-popover, .hub-card { background: #101923; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #lyrics p { transition: none; }
+      .playing .album i, #profileInitial::after { animation: none; }
+    }
+
   </style>
 </head>
 <body>
@@ -1651,6 +1922,10 @@
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
                   <span>网络</span>
                 </button>
+                <button class="nav-btn" data-tab="hub" onclick="switchTab('hub')" aria-label="伴侣" title="伴侣 · 个人主页、日历和音乐">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 17.6 8.7 14.4C6 11.6 10 9 12 11.6c2-2.6 6 0 3.3 2.8z"/></svg>
+                  <span>伴侣</span>
+                </button>
               </div>
 
               <div class="nav-bottom">
@@ -1660,7 +1935,7 @@
                 <button class="mini-tool-btn" id="btnNightDim" onclick="toggleNightDim()" title="夜间极暗微光模式（防烧屏 / 硬件降亮）">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
                 </button>
-                <button class="mini-tool-btn on" id="btnWakeLock" onclick="toggleWakeLock()" title="屏幕常亮锁 (切换常亮 / 45s 自动 DPMS 息屏)">
+                <button class="mini-tool-btn" id="btnWakeLock" onclick="toggleWakeLock()" title="屏幕常亮锁 (切换常亮 / 45s 自动 DPMS 息屏)">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
                 </button>
               </div>
@@ -1668,7 +1943,7 @@
 
             <!-- 右侧工作区 -->
             <div class="workspace">
-              <!-- 顶部全局状态条（仅在总览/容器/网络三页展示） -->
+              <!-- 时钟页只保留右上角的控制中心入口 -->
               <header class="topbar">
                 <div class="topbar-left">
                   <span class="page-title" id="pageTitle">系统总览</span>
@@ -1684,6 +1959,10 @@
                   <span class="capsule temp-cool mono" id="topTempCapsule">SoC 46.5℃</span>
                   <span class="capsule mono" id="topPowerCapsule">⚡ 84% · +4.5W</span>
                   <span class="capsule mono" style="color:#8b95a9;cursor:pointer;" id="topShiftCapsule" onclick="sleepPanelNow()" title="点击立即息屏（轻触屏幕唤醒）">OLED防烧屏</span>
+                  <button id="controlToggle" aria-label="控制中心" title="控制中心" aria-controls="control-center-popover" aria-haspopup="dialog" aria-expanded="false">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="3.5"/><rect x="2" y="14" width="20" height="7" rx="3.5"/><circle cx="6" cy="6.5" r="1.3"/><circle cx="18" cy="17.5" r="1.3"/></svg>
+                    <span id="controlSummary">均衡 · 60%</span>
+                  </button>
                 </div>
               </header>
 
@@ -1959,6 +2238,111 @@
                 <div class="net-detail-grid" id="netDetailGrid"></div>
               </section>
 
+              <section class="tab-page" id="page-hub" aria-label="桌面伴侣">
+                <article class="hub-card profile-card">
+                  <div class="hub-row">
+                    <div id="profileInitial" aria-hidden="true"></div>
+                    <div class="identity">
+                      <h2 id="profileName" class="truncate"></h2>
+                      <span id="hubSync" role="status"></span>
+                    </div>
+                  </div>
+                  <p id="profileBadge"></p>
+                  <div id="profileDetails">
+                    <p id="profileStatus"></p>
+                    <div class="focus-note">
+                      <strong><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="m12 12 9-9"/></svg>今日专注</strong>
+                      <p id="profileFocus"></p>
+                    </div>
+                    <div id="profileTags"></div>
+                    <button id="editFocus">编辑专注</button>
+                  </div>
+                  <form id="profileEditor" class="hub-form" hidden>
+                    <label>状态签名<input name="status" maxlength="80" autocomplete="off"></label>
+                    <label>今日专注<input name="focus" maxlength="100" autocomplete="off"></label>
+                    <div class="hub-row"><button type="button">取消</button><button type="submit">保存</button></div>
+                  </form>
+                </article>
+
+                <article class="hub-card calendar-card">
+                  <header class="hub-row">
+                    <h2 id="monthTitle"></h2>
+                    <button id="monthPrev" aria-label="上个月">‹</button>
+                    <button id="monthToday">今天</button>
+                    <button id="monthNext" aria-label="下个月">›</button>
+                  </header>
+                  <div class="weekdays"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+                  <div id="monthGrid"></div>
+                  <header class="hub-row agenda-head">
+                    <h3 id="agendaTitle">近期日程</h3>
+                    <span class="mono" id="eventCount"></span>
+                    <button id="addEvent" aria-label="新增日程">+</button>
+                  </header>
+                  <div id="eventList" tabindex="0" aria-labelledby="agendaTitle"></div>
+                  <form id="eventEditor" class="hub-form" hidden>
+                    <h2>新增日程</h2>
+                    <label>标题<input name="title" required maxlength="48" autocomplete="off" placeholder="考试、作业或待办"></label>
+                    <label>日期<input name="date" type="date" required min="0001-01-01" max="9999-12-31"></label>
+                    <div class="hub-row"><button type="button">取消</button><button type="submit">添加</button></div>
+                  </form>
+                </article>
+
+                <article class="hub-card music-card" id="musicCard">
+                  <div class="segments" id="musicModes" role="group" aria-label="播放来源">
+                    <button value="demo">曲库演示</button><button value="focus">番茄钟</button><button value="host" hidden>宿主机</button>
+                  </div>
+                  <div class="hub-row now-playing">
+                    <div class="album" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+                    <div class="track-info">
+                      <h2 id="trackTitle" class="truncate"></h2>
+                      <div class="hub-row"><span class="truncate" id="trackArtist"></span><span id="trackSource"></span></div>
+                    </div>
+                  </div>
+                  <div class="timeline"><div id="musicProgress"></div></div>
+                  <div class="hub-row mono track-time"><span id="trackPosition"></span><span id="trackDuration"></span></div>
+                  <div class="transport">
+                    <button id="prevTrack" aria-label="上一首"><svg viewBox="0 0 24 24"><path d="M4 4h3v16H4zM20 4 7 12l13 8z"/></svg></button>
+                    <button id="playTrack" aria-label="暂停"><svg viewBox="0 0 24 24"><path id="playGlyph"/></svg></button>
+                    <button id="nextTrack" aria-label="下一首"><svg viewBox="0 0 24 24"><path d="M17 4h3v16h-3zM4 4l13 8-13 8z"/></svg></button>
+                    <button id="synthSound" aria-label="开启合成器声音" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z"/><path id="soundGlyph" d="m16 10 5 5m0-5-5 5"/></svg></button>
+                  </div>
+                  <div id="lyrics" aria-label="实时歌词"></div>
+                </article>
+              </section>
+            </div>
+
+            <div class="inbox-layer" id="controlLayer">
+              <aside id="control-center-popover" role="dialog" aria-modal="true" aria-labelledby="controlHeading">
+                <header class="hub-row">
+                  <h2 id="controlHeading">控制中心</h2>
+                  <span id="controlNotice" role="status"></span>
+                  <button class="inbox-close" aria-label="关闭控制中心" id="controlClose">×</button>
+                </header>
+                <div class="control-block">
+                  <div class="hub-row">
+                    <strong>能效</strong>
+                    <div class="segments" data-setting="perf_mode" role="group" aria-label="能效">
+                      <button value="powersave">静默省电</button><button value="balanced">均衡</button><button value="performance">满血性能</button>
+                    </div>
+                  </div>
+                  <div class="hub-row">
+                    <strong>充电</strong>
+                    <div class="segments" data-setting="charge_mode" role="group" aria-label="充电">
+                      <button value="desk60">60% 桌面直供</button><button value="travel100">100% 出门满充</button>
+                    </div>
+                  </div>
+                </div>
+                <label class="control-block hub-row" for="brightness">
+                  <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></svg>
+                  亮度<input type="range" id="brightness" min="10" max="100" value="65"><output for="brightness" id="brightnessValue">65%</output>
+                </label>
+                <div class="control-tiles">
+                  <button data-switch="torch"><svg viewBox="0 0 24 24"><path d="M6 3h12v4l-3 4v10H9V11L6 7zM6 7h12m-6 6v2"/></svg>手电筒</button>
+                  <button data-switch="flipped"><svg viewBox="0 0 24 24"><path d="M3 4v6h6M21 20v-6h-6M3 10a9 9 0 0 1 17-2M21 14a9 9 0 0 1-17 2"/></svg>左右翻转</button>
+                  <button data-switch="always_on"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>常亮锁</button>
+                  <button id="sleepNow"><svg viewBox="0 0 24 24"><path d="M12 2v10M6 5.5a9 9 0 1 0 12 0"/></svg>立即息屏</button>
+                </div>
+              </aside>
             </div>
 
             <div class="inbox-layer" id="inboxLayer">
@@ -1990,7 +2374,7 @@
 
     <div class="preview-hint">
       <span>已解包并 1:1 移植 Wallpaper Engine (ID: 2868848122) 原版 2K 场景：双发射器流星、火箭推进呼吸耀斑、尾焰火星、烟头微光与窗口夜雾。</span>
-      <span>左侧栏可在「时钟 / 总览 / 容器 / 网络」4 页间秒切，点击「纯享壁纸」可隐藏侧栏变身纯净桌面动态时钟。</span>
+      <span>左侧栏可在「时钟 / 总览 / 容器 / 网络 / 伴侣」5 页间秒切，点击「纯享壁纸」可隐藏侧栏变身纯净桌面动态时钟。</span>
     </div>
   </div>
 
@@ -2004,9 +2388,11 @@
      * ============================================================================
      */
     const ADAPTER_CONFIG = {
-      mode: 'auto', // 'auto' (自动对接同源 :8090 /api/stats，本地 file:// 预览自动回退 mock) | 'api' | 'mock'
+      mode: 'auto', // 'auto' (自动对接同源 :8090 /api/stats，本地文件预览自动回退 mock) | 'api' | 'mock'
       statsUrl: '/api/stats',
       screenUrl: '/api/screen',
+      controlUrl: '/api/control',
+      hubUrl: '/api/hub',
       refreshMs: 1500,
       sleepRefreshMs: 5000,
       // 壁纸纹理入口：默认为空字符串 ''（启用内置零图片内存占用的「程序化月夜星轨 OLED 默认主题」，公开分发无版权依赖）；
@@ -2030,7 +2416,10 @@
     let liveApiActive = false;
     let panelAwake = true;
     let holeSide = 'left';
-    let screenBrightnessPct = 35;
+    const defaultControl = {
+      perf_mode: 'balanced', charge_mode: 'desk60', brightness_pct: 65,
+      torch: false, torch_supported: true, always_on: false, flipped: false
+    };
     let screenSleepInSec = null;
     let latestContainers = null;
 
@@ -2141,10 +2530,21 @@
     }
 
     function normalizeStatsPayload(raw) {
+      const screen = raw.screen || {};
+      const hasChargeMode = Boolean(raw.control?.charge_mode);
+      const control = {
+        ...defaultControl,
+        brightness_pct: screen.brightness_pct ?? screen.brightnessPct ?? 65,
+        always_on: screen.always_on ?? screen.alwaysOn ?? false,
+        flipped: screen.flipped ?? false,
+        torch_supported: Boolean(raw.control),
+        charge_mode: raw.bat?.limit_pct === 100 ? 'travel100' : 'desk60',
+        ...raw.control
+      };
       const sms = Array.isArray(raw.sms) ? raw.sms.filter(item => item && typeof item === 'object') : [];
       const custom = Array.isArray(raw.custom) ? raw.custom.filter(item => item && typeof item === 'object') : [];
       if (raw.memory && raw.power && raw.network && raw.network.cell5g) {
-        return Object.assign({}, raw, { sms, custom });
+        return Object.assign({}, raw, { sms, custom, control, hasChargeMode });
       }
       const cpu = raw.cpu || {};
       const gpu = raw.gpu || {};
@@ -2216,6 +2616,8 @@
         },
         sms,
         custom,
+        control,
+        hasChargeMode,
         power: normalizeBattery(bat),
         network: {
           primary,
@@ -2236,20 +2638,24 @@
       };
     }
 
-    async function postScreenState(body) {
-      if (!liveApiActive) return null;
+    async function dashboardRequest(url, body) {
+      const headers = smsToken ? { Authorization: 'Bearer ' + smsToken } : {};
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), 5000);
       try {
-        const res = await fetch(ADAPTER_CONFIG.screenUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        });
-        if (!res.ok) return null;
-        const st = await res.json();
-        DashboardDataAdapter.schedulePoll(160);
-        return st;
-      } catch (_) {
-        return null;
+        const options = { headers, cache: 'no-store', mode: 'same-origin', redirect: 'error', signal: abort.signal };
+        if (body) {
+          headers['Content-Type'] = 'application/json';
+          options.method = 'POST';
+          options.body = JSON.stringify(body);
+        }
+        const response = await fetch(url, options);
+        if (!response.ok) throw Object.assign(new Error('HTTP ' + response.status), { status: response.status });
+        const data = await response.json();
+        if (data.ok === false) throw new Error('写入失败');
+        return data;
+      } finally {
+        clearTimeout(timer);
       }
     }
 
@@ -2257,6 +2663,30 @@
       _timer: null,
       _onUpdate: null,
       _probed: false,
+      mock: false,
+      mockControl: { ...defaultControl },
+      mockHub: { player: { source: 'builtin', title: '', artist: '', lrc: '', playing: false, position_sec: 0, duration_sec: 0, updated_ts: 0 } },
+
+      async requestHub(body) {
+        if (this.mock) return Object.assign(this.mockHub, body);
+        const response = await dashboardRequest(ADAPTER_CONFIG.hubUrl, body);
+        return response.hub || response;
+      },
+
+      async writeControl(body) {
+        if (this.mock) {
+          if (!body.sleep_now) Object.assign(this.mockControl, body);
+          return this.mockControl;
+        }
+        try {
+          const result = await dashboardRequest(ADAPTER_CONFIG.controlUrl, body);
+          return result.control;
+        } catch (error) {
+          if (error.status !== 404 || !['brightness_pct','flipped','always_on','sleep_now'].some(key => key in body)) throw error;
+          await dashboardRequest(ADAPTER_CONFIG.screenUrl, 'brightness_pct' in body ? { pct: body.brightness_pct } : body);
+          return body;
+        }
+      },
 
       schedulePoll(ms) {
         if (this._timer) clearTimeout(this._timer);
@@ -2267,21 +2697,19 @@
         let nextMs = ADAPTER_CONFIG.refreshMs;
         try {
           const token = smsToken;
-          const res = await fetch(ADAPTER_CONFIG.statsUrl, {
-            cache: 'no-store', mode: 'same-origin', redirect: 'error',
-            headers: token ? { Authorization: 'Bearer ' + token } : {}
-          });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const raw = await res.json();
+          const revision = controlRevision;
+          const raw = await dashboardRequest(ADAPTER_CONFIG.statsUrl);
           if (token !== smsToken) return;
           this._probed = true;
           liveApiActive = true;
           setConnectionAlive(true);
           const mapped = normalizeStatsPayload(raw);
+          if (revision !== controlRevision || controlQueue.length) mapped.control = null;
           if (mapped.screen) {
             panelAwake = mapped.screen.awake;
             if (!panelAwake && localKiosk) {
               closeInbox();
+              closeControl();
               this.schedulePoll(ADAPTER_CONFIG.sleepRefreshMs);
               return;
             }
@@ -2301,6 +2729,9 @@
 
       _startMock() {
         liveApiActive = false;
+        this.mock = true;
+        this.mockControl.flipped = holeSide === 'right';
+        initHub();
         setConnectionAlive(true);
         if (this._timer) clearInterval(this._timer);
         this._timer = setInterval(() => {
@@ -2812,6 +3243,8 @@
 
         return {
           uptimeText: '运行 14天 06:42',
+          control: { ...DashboardDataAdapter.mockControl },
+          hasChargeMode: true,
           runningContainers: 5,
           cpu: { pct: this.cpuBase, load: stress ? '5.84' : '1.12', tempC: cpuTemp },
           gpu: { pct: this.gpuBase, freqMhz: stress ? 670 : (this.gpuBase > 25 ? 490 : 305), tempC: gpuTemp },
@@ -3007,7 +3440,7 @@
       }
     }
 
-    function inboxNode(tag, className, text) {
+    function makeNode(tag, className, text) {
       const node = document.createElement(tag);
       if (className) node.className = className;
       if (text != null) node.textContent = text;
@@ -3015,15 +3448,15 @@
     }
 
     function smsCard(item, otp) {
-      const card = inboxNode('article');
-      const meta = card.appendChild(inboxNode('div', 'inbox-meta'));
-      meta.appendChild(inboxNode('strong', '', item.from || '未知发件人'));
-      meta.appendChild(inboxNode('time', '', item.time || '--'));
-      card.appendChild(inboxNode('p', 'sms-body', item.text));
+      const card = makeNode('article');
+      const meta = card.appendChild(makeNode('div', 'inbox-meta'));
+      meta.appendChild(makeNode('strong', '', item.from || '未知发件人'));
+      meta.appendChild(makeNode('time', '', item.time || '--'));
+      card.appendChild(makeNode('p', 'sms-body', item.text));
       if (otp) {
-        const row = card.appendChild(inboxNode('div', 'otp-row'));
-        row.appendChild(inboxNode('code', '', otp));
-        const button = row.appendChild(inboxNode('button', 'copy-otp', '复制验证码'));
+        const row = card.appendChild(makeNode('div', 'otp-row'));
+        row.appendChild(makeNode('code', '', otp));
+        const button = row.appendChild(makeNode('button', 'copy-otp', '复制验证码'));
         button.setAttribute('aria-live', 'polite');
         button.onclick = async () => {
           button.textContent = await writeClipboard(otp) ? '已复制' : '请手动复制';
@@ -3034,10 +3467,10 @@
     }
 
     function customCard(item) {
-      const card = inboxNode('article');
-      card.appendChild(inboxNode('span', '', item.label || '自定义指标'));
-      card.appendChild(inboxNode('strong', 'custom-value', item.value == null ? '--' : item.value));
-      if (item.sub) card.appendChild(inboxNode('p', 'custom-sub', item.sub));
+      const card = makeNode('article');
+      card.appendChild(makeNode('span', '', item.label || '自定义指标'));
+      card.appendChild(makeNode('strong', 'custom-value', item.value == null ? '--' : item.value));
+      if (item.sub) card.appendChild(makeNode('p', 'custom-sub', item.sub));
       return card;
     }
 
@@ -3064,7 +3497,7 @@
       const empty = smsToken ? '未收到短信，请检查令牌或稍后再试。' :
         '暂无短信。本机 Kiosk 直接显示收件箱，远端浏览器需在顶部鉴权解锁后才能查看短信。';
       const cards = sms.map((item, i) => smsCard(item, codes[i]));
-      if (!cards.length) cards.push(inboxNode('p', 'inbox-empty', empty));
+      if (!cards.length) cards.push(makeNode('p', 'inbox-empty', empty));
       document.getElementById('smsList').replaceChildren(...cards);
     }
 
@@ -3076,11 +3509,11 @@
       lastCustom = key;
       document.getElementById('customTotal').textContent = custom.length;
       const cards = custom.map(customCard);
-      if (!cards.length) cards.push(inboxNode('p', 'inbox-empty', '暂无卡片。通过 /api/custom 添加指标后将在此显示。'));
+      if (!cards.length) cards.push(makeNode('p', 'inbox-empty', '暂无卡片。通过 /api/custom 添加指标后将在此显示。'));
       document.getElementById('customList').replaceChildren(...cards);
     }
 
-    // 仅在本页内存中保留令牌，仅随同源统计请求发送。
+    // 令牌只保存在本页内存中，仅随同源 API 请求发送。
     inboxAuth.onsubmit = event => {
       event.preventDefault();
       smsToken = smsToken ? '' : tokenField.value.trim();
@@ -3091,6 +3524,7 @@
       lastSms = undefined;
       renderSms([]);
       DashboardDataAdapter.schedulePoll(0);
+      pollHub();
     };
 
     function setInboxOpen(open) {
@@ -3126,6 +3560,129 @@
       if (event.key === 'Escape') closeInbox();
     });
 
+    /* 控制中心。串行提交，未确认的操作叠加在最后一次确认的设备状态上。 */
+    const byId = id => document.getElementById(id);
+    const controlLayer = byId('controlLayer');
+    const brightness = byId('brightness');
+    let control = { ...defaultControl };
+    let confirmedControl = { ...defaultControl };
+    let controlRevision = 0;
+    const controlQueue = [];
+    let adjustingBrightness = false;
+    let lastPower;
+    let hasChargeControl = false;
+
+    function setControlOpen(open) {
+      controlLayer.classList.toggle('open', open);
+      byId('controlToggle').setAttribute('aria-expanded', String(open));
+      document.querySelectorAll('#pixelShiftStage > .nav-rail, #pixelShiftStage > .workspace').forEach(el => {
+        el.inert = open;
+      });
+      (open ? byId('controlClose') : byId('controlToggle')).focus({ preventScroll: true });
+    }
+
+    function closeControl() {
+      if (controlLayer.classList.contains('open')) setControlOpen(false);
+    }
+
+    byId('controlToggle').onclick = () => setControlOpen(!controlLayer.classList.contains('open'));
+    byId('controlClose').onclick = closeControl;
+    controlLayer.onclick = e => { if (e.target === controlLayer) closeControl(); };
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') closeControl();
+      if (currentTab === 'hub' || controlLayer.classList.contains('open')) resetIdleClockTimer();
+    });
+
+    function renderPowerMode() {
+      if (!lastPower) return;
+      const travel = control.charge_mode === 'travel100';
+      const { bypassActive, guardOnline, limitPct = 60, modeText } = lastPower;
+      const limit = hasChargeControl ? 60 : limitPct;
+      const badge = travel ? '100% 出门满充' : bypassActive ? limit + '% 旁路直供' :
+        guardOnline || hasChargeControl ? limit + '% 限充护航' : modeText;
+      byId('clkPowerBadge').hidden = !travel && !bypassActive && !guardOnline && !hasChargeControl;
+      for (const el of [byId('clkPowerBadge'), byId('batModeText')]) {
+        el.textContent = badge;
+        el.classList.toggle('bypass', !travel && Boolean(bypassActive));
+      }
+    }
+
+    function renderControl() {
+      control = { ...confirmedControl };
+      for (const item of controlQueue) Object.assign(control, item.body);
+      const mode = { powersave: '省电', balanced: '均衡', performance: '性能' }[control.perf_mode];
+      byId('controlSummary').textContent = (mode || '均衡') + (control.charge_mode === 'travel100' ? ' · 100%' : ' · 60%');
+      for (const group of controlLayer.querySelectorAll('[data-setting]')) {
+        for (const button of group.children) {
+          button.setAttribute('aria-pressed', String(button.value === control[group.dataset.setting]));
+        }
+      }
+      for (const button of controlLayer.querySelectorAll('[data-switch]')) {
+        const key = button.dataset.switch;
+        button.disabled = key === 'torch' && !control.torch_supported;
+        button.title = button.disabled ? '硬件未就绪' : '';
+        button.setAttribute('aria-pressed', String(Boolean(control[key])));
+      }
+      if (!adjustingBrightness) {
+        brightness.value = control.brightness_pct;
+        byId('brightnessValue').textContent = brightness.value + '%';
+      }
+      const side = control.flipped ? 'right' : 'left';
+      if (side !== holeSide) setHoleSide(side, false);
+      if (wakeLockWanted !== control.always_on) {
+        wakeLockWanted = control.always_on;
+        if (wakeLockWanted) acquireWakeLock();
+        else if (wakeLockSentinel) { wakeLockSentinel.release().catch(() => {}); wakeLockSentinel = null; }
+      }
+      byId('btnWakeLock').classList.toggle('on', wakeLockWanted);
+      renderPowerMode();
+    }
+
+    async function changeControl(body) {
+      controlRevision++;
+      controlQueue.push({ body, token: smsToken });
+      renderControl();
+      if (controlQueue.length > 1) return;
+      const notice = byId('controlNotice');
+      while (controlQueue.length) {
+        const item = controlQueue[0];
+        try {
+          if (item.token !== smsToken) continue;
+          notice.textContent = '正在应用…';
+          const result = await DashboardDataAdapter.writeControl(item.body);
+          Object.assign(confirmedControl, item.body, result);
+          notice.textContent = DashboardDataAdapter.mock ? '本地仿真' : '';
+        } catch (error) {
+          notice.textContent = [401,403].includes(error.status) ? '请在短信 / 扩展中输入令牌' :
+            error.status === 404 ? '当前后端暂不支持' : '未能应用设置';
+        } finally {
+          controlQueue.shift();
+          controlRevision++;
+          renderControl();
+        }
+      }
+      if (!DashboardDataAdapter.mock) DashboardDataAdapter.schedulePoll(250);
+    }
+
+    for (const group of controlLayer.querySelectorAll('[data-setting]')) {
+      for (const button of group.children) button.onclick = () => changeControl({ [group.dataset.setting]: button.value });
+    }
+    for (const button of controlLayer.querySelectorAll('[data-switch]')) {
+      const key = button.dataset.switch;
+      button.onclick = () => changeControl({ [key]: !control[key] });
+    }
+    brightness.oninput = () => {
+      adjustingBrightness = true;
+      byId('brightnessValue').textContent = brightness.value + '%';
+    };
+    brightness.onchange = () => {
+      adjustingBrightness = false;
+      changeControl({ brightness_pct: Number(brightness.value) });
+    };
+    brightness.onblur = () => { adjustingBrightness = false; };
+    byId('sleepNow').onclick = sleepPanelNow;
+
+
     function renderOverview(d, preview = false) {
       if (!preview || !liveApiActive) updateInbox(d.sms, d.custom);
       const n = d.network;
@@ -3152,6 +3709,7 @@
       }
       if (d.kernel) {
         document.getElementById('topKernel').textContent = d.kernel;
+        byId('topHost').title = d.kernel;
       }
       const runCnt = d.runningContainers !== undefined ? d.runningContainers : 0;
       document.getElementById('navDockerCount').textContent = runCnt;
@@ -3161,15 +3719,12 @@
       document.getElementById('clkPillNet').textContent = `${primaryLabel} ↓ ${formatRate(primaryRx)}`;
       document.getElementById('clkPillDk').textContent = `Docker ${runCnt} 运行`;
 
-      // 同步硬件屏幕状态（常亮 / 自动息屏倒计时 / 180° 翻转挖孔侧）
+      lastPower = d.power;
+      hasChargeControl = d.hasChargeMode;
+      if (!preview && d.control) confirmedControl = d.control;
+      renderControl();
       if (d.screen) {
-        wakeLockWanted = Boolean(d.screen.alwaysOn);
-        document.getElementById('btnWakeLock').classList.toggle('on', wakeLockWanted);
-        screenBrightnessPct = d.screen.brightnessPct || 35;
         screenSleepInSec = d.screen.sleepInSec;
-        const targetSide = d.screen.flipped ? 'right' : 'left';
-        if (targetSide !== holeSide) setHoleSide(targetSide, false);
-        document.getElementById('btnFlipScreen').classList.toggle('on', d.screen.flipped);
         const [dx, dy] = SHIFT_PATH[shiftIdx];
         const sleepHint = wakeLockWanted ? '常亮' : (screenSleepInSec !== null ? `${screenSleepInSec}s息屏` : '自动息屏');
         document.getElementById('topShiftCapsule').textContent = `${sleepHint} · 微移(${dx},${dy})`;
@@ -3229,14 +3784,7 @@
       batPwrEl.textContent = hasWatts ? `${sign}${d.power.watts.toFixed(2)}W` : '-- W';
       batPwrEl.style.color = d.power.isDischarging ? '#f2c477' : '#70e5cc';
       applyTempBadge(document.getElementById('batTempPill'), d.power.tempC);
-      const { bypassActive, guardOnline, limitPct = 60, cycleCount, healthPct } = d.power;
-      const badge = bypassActive ? `${limitPct}% 旁路直供` : guardOnline ? `${limitPct}% 限充护航` : '';
-      const clockBadge = document.getElementById('clkPowerBadge');
-      clockBadge.hidden = !badge;
-      for (const el of [clockBadge, document.getElementById('batModeText')]) {
-        el.textContent = badge || d.power.modeText;
-        el.classList.toggle('bypass', Boolean(bypassActive));
-      }
+      const { cycleCount, healthPct } = d.power;
       document.getElementById('batCycles').textContent = cycleCount == null ? '--' : cycleCount;
       document.getElementById('batHealth').textContent = healthPct == null ? '--' : healthPct + '%';
       const hasVC = d.power.voltV !== null && d.power.voltV !== undefined && d.power.currA !== null && d.power.currA !== undefined;
@@ -3460,15 +4008,566 @@
       grid.replaceChildren(frag);
     }
 
+    /* 伴侣：日期按本地日历生成，倒计时按日序相减以避开夏令时。 */
+    function dateKey(date) {
+      return [String(date.getFullYear()).padStart(4, '0'), String(date.getMonth() + 1).padStart(2, '0'),
+        String(date.getDate()).padStart(2, '0')].join('-');
+    }
+
+    function dayFromNow(offset) {
+      const date = new Date();
+      date.setDate(date.getDate() + offset);
+      return dateKey(date);
+    }
+
+    const defaultProfile = {
+      name: 'Lucy', badge: 'CS Freshman · Debian 13 ARM64 Lab',
+      status: '在宿舍里搭一座小小的云。',
+      focus: '让主线内核点亮这块屏幕',
+      tags: ['Debian 13', 'ARM64', 'Linux 7.4', 'Docker']
+    };
+    const hub = { profile: defaultProfile, events: [] };
+    let today = dayFromNow(0);
+    let month = today.slice(0, 7);
+    let selectedDate = '';
+    const profileEditor = byId('profileEditor');
+    const eventEditor = byId('eventEditor');
+
+    function renderProfile() {
+      const profile = hub.profile;
+      const name = String(profile.name || defaultProfile.name).trim() || 'Lucy';
+      byId('profileInitial').textContent = Array.from(name)[0].toUpperCase();
+      byId('profileName').textContent = name;
+      byId('profileBadge').textContent = profile.badge || defaultProfile.badge;
+      byId('profileStatus').textContent = profile.status || '写下今天的心情';
+      byId('profileFocus').textContent = profile.focus || '设定一个小目标';
+      const tags = Array.isArray(profile.tags) ? profile.tags : defaultProfile.tags;
+      byId('profileTags').replaceChildren(...tags.map(tag => makeNode('span', '', tag)));
+    }
+
+    function toggleProfileEditor(open) {
+      byId('profileDetails').hidden = open;
+      profileEditor.hidden = !open;
+      if (open) {
+        profileEditor.elements.status.value = hub.profile.status || '';
+        profileEditor.elements.focus.value = hub.profile.focus || '';
+        profileEditor.elements.focus.focus();
+      } else byId('editFocus').focus();
+    }
+    byId('editFocus').onclick = () => toggleProfileEditor(true);
+    profileEditor.querySelector('button').onclick = () => toggleProfileEditor(false);
+    profileEditor.onsubmit = event => {
+      event.preventDefault();
+      saveHub('profile', { ...hub.profile, status: profileEditor.elements.status.value.trim(),
+        focus: profileEditor.elements.focus.value.trim() });
+      toggleProfileEditor(false);
+    };
+
+    function renderAgenda() {
+      const entries = hub.events.filter(item => !selectedDate || item.date === selectedDate);
+      entries.sort((a, b) => {
+        const pastA = a.date < today, pastB = b.date < today;
+        if (pastA !== pastB) return pastA ? 1 : -1;
+        return pastA ? b.date.localeCompare(a.date) : a.date.localeCompare(b.date);
+      });
+      byId('agendaTitle').textContent = selectedDate ? selectedDate.slice(5).replace('-', ' 月 ') + ' 日' : '近期日程';
+      byId('eventCount').textContent = entries.length;
+      const rows = entries.map(item => {
+        const days = Math.round((Date.parse(item.date) - Date.parse(today)) / 86400000);
+        const label = days < 0 ? '已过' : days === 0 ? '今天' : days === 1 ? '明天' : 'D-' + days;
+        const row = makeNode('div', 'hub-row event-row');
+        const title = makeNode('div', 'truncate', item.title);
+        title.title = item.title;
+        title.append(makeNode('small', 'truncate', [item.date, item.tag].filter(Boolean).join(' · ')));
+        const remove = makeNode('button', 'event-delete', '×');
+        remove.setAttribute('aria-label', '删除 ' + item.title);
+        remove.onclick = () => saveHub('events', hub.events.filter(entry => entry !== item));
+        row.append(title, makeNode('span', 'countdown' + (days < 0 ? ' past' : days <= 3 ? ' soon' : ''), label), remove);
+        return row;
+      });
+      if (!rows.length) rows.push(makeNode('p', 'agenda-empty', selectedDate ? '这一天暂无日程' : '暂无日程'));
+      byId('eventList').replaceChildren(...rows);
+    }
+
+    function renderCalendar() {
+      const [year, number] = month.split('-').map(Number);
+      byId('monthTitle').textContent = year + ' 年 ' + number + ' 月';
+      const first = new Date(month + '-01T12:00');
+      const offset = (first.getDay() + 6) % 7;
+      const marked = new Set(hub.events.map(item => item.date));
+      const buttons = [];
+      for (const date = first; date.getMonth() === number - 1; date.setDate(date.getDate() + 1)) {
+        const key = dateKey(date);
+        const button = makeNode('button', marked.has(key) ? 'has-event' : '');
+        if (!buttons.length) button.style.gridColumnStart = offset + 1;
+        button.append(makeNode('span', '', date.getDate()));
+        button.dataset.date = key;
+        button.setAttribute('aria-label', key + (marked.has(key) ? ' 有日程' : ''));
+        if (today === key) button.setAttribute('aria-current', 'date');
+        button.setAttribute('aria-pressed', String(selectedDate === key));
+        button.onclick = () => {
+          selectedDate = selectedDate === key ? '' : key;
+          for (const day of buttons) day.setAttribute('aria-pressed', String(selectedDate === day.dataset.date));
+          renderAgenda();
+          byId('eventList').scrollTop = 0;
+        };
+        buttons.push(button);
+      }
+      byId('monthGrid').replaceChildren(...buttons);
+      renderAgenda();
+    }
+
+    function changeMonth(step) {
+      const date = new Date(month + '-01T12:00');
+      date.setMonth(date.getMonth() + step);
+      if (date.getFullYear() < 1 || date.getFullYear() > 9999) return;
+      month = step ? dateKey(date).slice(0, 7) : today.slice(0, 7);
+      selectedDate = '';
+      renderCalendar();
+    }
+    byId('monthPrev').onclick = () => changeMonth(-1);
+    byId('monthNext').onclick = () => changeMonth(1);
+    byId('monthToday').onclick = () => changeMonth(0);
+
+    function toggleEventEditor(open) {
+      for (const child of eventEditor.parentElement.children) {
+        if (child !== eventEditor) child.inert = open;
+      }
+      eventEditor.hidden = !open;
+      if (open) {
+        eventEditor.elements.title.value = '';
+        eventEditor.elements.date.value = selectedDate || (month === today.slice(0, 7) ? today : month + '-01');
+        eventEditor.elements.title.focus();
+      } else byId('addEvent').focus();
+    }
+    byId('addEvent').onclick = () => toggleEventEditor(true);
+    eventEditor.querySelector('button').onclick = () => toggleEventEditor(false);
+    eventEditor.onsubmit = event => {
+      event.preventDefault();
+      const title = eventEditor.elements.title.value.trim();
+      if (!title) return eventEditor.elements.title.focus();
+      const date = eventEditor.elements.date.value;
+      month = date.slice(0, 7);
+      if (selectedDate) selectedDate = date;
+      saveHub('events', [...hub.events, { id: 'e' + Date.now(), title, date, tag: '待办' }]);
+      toggleEventEditor(false);
+    };
+
+    // 只缓存名片、日程及未同步字段。轮询不能覆盖尚未写回的离线编辑。
+    const dirtyHub = new Set();
+    let hubRevision = 0;
+    let hubPolling = false;
+    let hubWrites = Promise.resolve();
+    const hubCacheKey = () => DashboardDataAdapter.mock ? 'munch_hub_mock' : 'munch_hub';
+    let lastCache = '';
+
+    function cacheHub() {
+      try {
+        const snapshot = JSON.stringify({ ...hub, dirty: [...dirtyHub] });
+        if (snapshot !== lastCache) localStorage.setItem(hubCacheKey(), snapshot);
+        lastCache = snapshot;
+      } catch (_) { byId('hubSync').textContent = '缓存不可用'; }
+    }
+
+    function mergeHub(data) {
+      if (data.profile && !dirtyHub.has('profile')) {
+        const profile = { ...defaultProfile, ...data.profile };
+        if (JSON.stringify(profile) !== JSON.stringify(hub.profile)) {
+          hub.profile = profile;
+          renderProfile();
+        }
+      }
+      if (Array.isArray(data.events) && !dirtyHub.has('events')) {
+        const events = data.events.filter(item => item && typeof item.date === 'string' &&
+          /^\d{4}-\d{2}-\d{2}$/.test(item.date) && Number.isFinite(Date.parse(item.date)));
+        if (JSON.stringify(events) !== JSON.stringify(hub.events)) {
+          hub.events = events;
+          renderCalendar();
+        }
+      }
+    }
+
+    function initHub() {
+      let cached;
+      lastCache = '';
+      try { cached = JSON.parse(localStorage.getItem(hubCacheKey())); } catch (_) {}
+      dirtyHub.clear();
+      hub.profile = defaultProfile;
+      hub.events = [];
+      if (cached) {
+        mergeHub(cached);
+        for (const field of ['profile','events']) if (cached.dirty?.includes(field)) dirtyHub.add(field);
+      } else if (DashboardDataAdapter.mock) {
+        hub.events = [
+          { id: 'lab', title: '内核实验报告', date: dayFromNow(1), tag: 'DDL' },
+          { id: 'math', title: '高等数学测验', date: dayFromNow(8), tag: '考试' }
+        ];
+      }
+      if (DashboardDataAdapter.mock) {
+        Object.assign(DashboardDataAdapter.mockHub, hub);
+        cacheHub();
+      }
+      renderProfile();
+      renderCalendar();
+      byId('hubSync').textContent = '本地缓存';
+    }
+
+    function saveHub(field, value) {
+      hubRevision++;
+      hub[field] = value;
+      dirtyHub.add(field);
+      if (field === 'profile') renderProfile();
+      else renderCalendar();
+      byId('hubSync').textContent = '正在保存…';
+      cacheHub();
+      const token = smsToken;
+      hubWrites = hubWrites.then(async () => {
+        try {
+          if (token !== smsToken) return;
+          await DashboardDataAdapter.requestHub({ [field]: value });
+          if (hub[field] === value) dirtyHub.delete(field);
+          byId('hubSync').textContent = hubStatus();
+        } catch (_) {
+          byId('hubSync').textContent = '仅保存在本地';
+        } finally {
+          hubRevision++;
+          cacheHub();
+        }
+      });
+    }
+
+    function hubStatus() {
+      if (dirtyHub.size) return '仅保存在本地';
+      return DashboardDataAdapter.mock ? '本地仿真' : '已同步';
+    }
+
+    async function pollHub() {
+      if (currentTab !== 'hub' || hubPolling || document.hidden || (!panelAwake && localKiosk)) return;
+      const nextDay = dayFromNow(0);
+      if (today !== nextDay) {
+        if (!selectedDate && month === today.slice(0, 7)) month = nextDay.slice(0, 7);
+        today = nextDay;
+        renderCalendar();
+      }
+      const revision = hubRevision;
+      const token = smsToken;
+      hubPolling = true;
+      try {
+        const data = await DashboardDataAdapter.requestHub();
+        if (token !== smsToken) return;
+        if (revision === hubRevision) {
+          mergeHub(data);
+          byId('hubSync').textContent = hubStatus();
+          cacheHub();
+        }
+        syncHost(data.player);
+      } catch (_) {
+        byId('hubSync').textContent = '本地缓存';
+        syncHost(null);
+      } finally {
+        hubPolling = false;
+      }
+    }
+
+
+    /* 伴侣播放器。时间轴单位为秒，宿主机使用 Unix 时间，本地用独立起点。 */
+    const demoTracks = [
+      {
+        title: 'Orbital Drift', artist: 'Mainline 7.4', duration_sec: 72,
+        roots: [48, 53, 45, 50], pattern: [0, 7, 14, 16, 19, 14, 7, 16],
+        lrc: `[00:00.00]月光落在串口上
+[00:05.25]Boot into the blue
+[00:11.50]第一颗星亮起，回车
+[00:17.00]风扇停了，夜还在转
+[00:23.25]A heartbeat every second
+[00:29.50]把引力调低一点
+[00:35.00]沿着轨道读你的来信
+[00:41.25]No packets lost tonight
+[00:47.50]地平线弯成一枚括号
+[00:53.00]另一半留给明天
+[00:59.25]We drift in perfect time
+[01:05.50]等下一次日出中断`
+      },
+      {
+        title: 'Night City Rain', artist: 'Edgerunner Lab', duration_sec: 64,
+        roots: [47, 43, 50, 45], pattern: [12, 7, 15, 22, 19, 14, 7, 10],
+        lrc: `[00:00.00]雨把街灯拆成像素
+[00:04.80]Neon on a wet rooftop
+[00:10.20]末班车穿过隧道
+[00:15.30]信号在窗边闪了一下
+[00:20.75]Routing through the clouds
+[00:26.10]你发来一整座城市
+[00:31.60]压缩成两秒的雨声
+[00:36.90]Listen to the quiet bits
+[00:42.25]屋檐下一排蓝色光标
+[00:47.50]等我写完最后一行
+[00:52.80]The night is still online
+[00:58.20]天亮前一起回家`
+      },
+      {
+        title: 'Dormitory Midnight', artist: 'Study Beats', duration_sec: 80,
+        roots: [41, 48, 43, 46], pattern: [0, 12, 7, 17, 12, 21, 19, 7],
+        lrc: `[00:00.00]宿舍熄灯，屏幕微亮
+[00:06.40]One desk, one little sky
+[00:12.80]笔尖沿着电路散步
+[00:19.20]纸上长出一棵树
+[00:25.60]Branch out, find a leaf
+[00:32.00]递归到最初的问题
+[00:38.40]水杯里有半个月亮
+[00:44.80]Take a sip of midnight
+[00:51.20]把难题拆成小小的步子
+[00:57.60]绿灯一盏一盏亮起
+[01:04.00]All tests pass at dawn
+[01:12.00]收好星光，明天见`
+      }
+    ];
+    const pomodoro = {
+      title: '专注时间', artist: 'Pomodoro', duration_sec: 1500,
+      lrc: `[00:00.00]选一件事，先做五分钟
+[00:15.00]把通知静音
+[01:00.00]写下第一步
+[03:00.00]放松肩膀，保持呼吸
+[05:00.00]只看眼前这一小步
+[08:00.00]让思路自然展开
+[12:30.00]已过半，保持节奏
+[16:00.00]把新想法记在一旁
+[20:00.00]还有五分钟，开始收尾
+[23:00.00]检查今天的成果
+[24:30.00]保存进度，记下下一步
+[25:00.00]专注完成，起身休息吧`
+    };
+
+    function parseLrc(lrc) {
+      const lines = [];
+      let offset = 0;
+      for (const row of String(lrc || '').split(/\r?\n/)) {
+        const shift = row.match(/\[offset:([+-]?\d+)\]/i);
+        if (shift) offset = Number(shift[1]) / 1000;
+        const stamp = /\[(\d+):([0-5]?\d)(?:[.:](\d{1,3}))?\]/g;
+        const text = row.replace(stamp, '').trim();
+        if (!text) continue;
+        for (const [, min, sec, fraction] of row.matchAll(stamp)) {
+          lines.push({ time: Number(min) * 60 + Number(sec) + Number('0.' + (fraction || 0)), text });
+        }
+      }
+      for (const line of lines) line.time -= offset;
+      return lines.sort((a, b) => a.time - b.time);
+    }
+
+    function lyricIndex(lines, position) {
+      let low = 0, high = lines.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (lines[mid].time <= position) low = mid + 1;
+        else high = mid;
+      }
+      return low - 1;
+    }
+
+    function timeLabel(seconds) {
+      return [Math.floor(seconds / 60), Math.floor(seconds % 60)].map(n => String(n).padStart(2, '0')).join(':');
+    }
+
+    let trackIndex = 0;
+    let musicMode = 'demo';
+    let followHost = true;
+    let hostPlayer = null;
+    let hostHold = null;
+    let localStart = Date.now();
+    let localPause = null;
+    let activeLrc = null;
+    let lines = [];
+    let highlighted = null;
+
+    // 相邻句复用节点，保留位移与缩放过渡。跳转时只生成目标附近的三行。
+    function showLyrics(position, lrc) {
+      if (activeLrc !== lrc) {
+        activeLrc = lrc;
+        lines = parseLrc(lrc);
+        highlighted = null;
+        byId('lyrics').replaceChildren();
+      }
+      const index = lyricIndex(lines, position);
+      if (index === highlighted) return;
+      highlighted = index;
+      const view = byId('lyrics');
+      for (const node of [...view.children]) {
+        if (Math.abs(Number(node.dataset.line) - index) > 1) node.remove();
+      }
+      for (let i = index - 1; i <= index + 1; i++) {
+        let node = view.querySelector('[data-line="' + i + '"]');
+        if (!node) {
+          node = makeNode('p');
+          node.dataset.line = i;
+          node.append(makeNode('span', '', lines[i]?.text || ''));
+          if (i < index) view.prepend(node);
+          else view.append(node);
+        }
+        if (!lines[i]) node.firstChild.textContent = i === index ? (lines.length ? '♪' : '暂无同步歌词') : '';
+        node.style.setProperty('--offset', (i - index) * 100 + '%');
+        node.classList.toggle('current', i === index);
+      }
+    }
+
+    function hostPosition() {
+      const updated = Number(hostPlayer.updated_ts);
+      const delta = hostPlayer.playing && updated > 0 ? Math.max(0, Date.now() / 1000 - updated) : 0;
+      return Math.max(0, (Number(hostPlayer.position_sec) || 0) + delta);
+    }
+
+    function syncHost(player) {
+      const valid = player?.source === 'host' && String(player.title || '').trim();
+      if (!valid || hostPlayer?.title !== player.title) hostHold = null;
+      hostPlayer = valid ? player : null;
+      byId('musicModes').querySelector('[value="host"]').hidden = !valid;
+      if (followHost && musicMode !== (valid ? 'host' : 'demo')) selectMode(valid ? 'host' : 'demo');
+      else renderPlayer();
+    }
+
+    function selectMode(mode) {
+      musicMode = mode;
+      localStart = Date.now();
+      localPause = hostHold = null;
+      activeLrc = null;
+      stopSynth();
+      renderPlayer();
+    }
+
+    function changeTrack(step) {
+      followHost = false;
+      trackIndex = (trackIndex + step + demoTracks.length) % demoTracks.length;
+      selectMode('demo');
+    }
+
+    for (const button of byId('musicModes').children) {
+      button.onclick = () => {
+        followHost = button.value === 'host';
+        if (musicMode !== button.value || hostHold !== null) selectMode(button.value);
+      };
+    }
+    byId('prevTrack').onclick = () => changeTrack(-1);
+    byId('nextTrack').onclick = () => changeTrack(1);
+    byId('playTrack').onclick = () => {
+      if (musicMode === 'host') {
+        hostHold = hostHold === null ? hostPosition() : null;
+      } else if (localPause === null) {
+        localPause = (Date.now() - localStart) / 1000;
+        stopSynth();
+      } else {
+        localStart = Date.now() - (localPause >= 1500 ? 0 : localPause * 1000);
+        localPause = null;
+      }
+      renderPlayer();
+    };
+
+    // 本地合成器由触控开启，按时间轴调度低音与分解和弦，不加载音频文件。
+    let audioContext;
+    let synthBus;
+    let soundOn = false;
+    let lastBeat = -1;
+    function stopSynth() {
+      if (synthBus) synthBus.disconnect();
+      synthBus = null;
+      lastBeat = -1;
+    }
+
+    byId('synthSound').onclick = async () => {
+      if (!soundOn) {
+        try {
+          audioContext ||= new (window.AudioContext || window.webkitAudioContext)();
+          await audioContext.resume();
+        } catch (_) {
+          byId('trackSource').textContent = '声音不可用';
+          return;
+        }
+      } else stopSynth();
+      soundOn = !soundOn;
+      byId('synthSound').setAttribute('aria-pressed', String(soundOn));
+      byId('synthSound').setAttribute('aria-label', soundOn ? '关闭合成器声音' : '开启合成器声音');
+      byId('soundGlyph').setAttribute('d', soundOn ? 'M16 9q3 3 0 6m3-9q6 6 0 12' : 'm16 10 5 5m0-5-5 5');
+    };
+
+    function playBeat(track, position) {
+      const step = track.duration_sec / 128;
+      const beat = Math.floor(position / step);
+      if (beat === lastBeat) return;
+      lastBeat = beat;
+      if (!synthBus) {
+        synthBus = audioContext.createGain();
+        synthBus.connect(audioContext.destination);
+      }
+      const root = track.roots[Math.floor(beat / 8) % 4];
+      const note = (pitch, duration, volume) => {
+        const now = audioContext.currentTime;
+        const wave = audioContext.createOscillator();
+        wave.frequency.value = 440 * 2 ** ((pitch - 69) / 12);
+        const amp = audioContext.createGain();
+        amp.gain.setValueAtTime(0, now);
+        amp.gain.linearRampToValueAtTime(volume, now + .045);
+        amp.gain.exponentialRampToValueAtTime(.0001, now + duration);
+        wave.connect(amp).connect(synthBus);
+        wave.start(now);
+        wave.stop(now + duration);
+      };
+      if (beat % 4 === 0) note(root - 12, step * 5, .095);
+      note(root + track.pattern[beat % 8], step * 3, .065);
+    }
+
+    function renderPlayer() {
+      if (currentTab !== 'hub' || document.hidden || (!panelAwake && localKiosk)) return;
+      const host = musicMode === 'host', focus = musicMode === 'focus';
+      const track = host ? hostPlayer : focus ? pomodoro : demoTracks[trackIndex];
+      const duration = Math.max(0, Number(track.duration_sec) || 0);
+      let position = host ? hostHold ?? hostPosition() : localPause ?? Math.max(0, (Date.now() - localStart) / 1000);
+      if (!host && position >= duration) {
+        if (!focus) {
+          trackIndex = (trackIndex + 1) % demoTracks.length;
+          return selectMode('demo');
+        }
+        localPause = duration;
+      }
+      if (duration) position = Math.min(duration, position);
+      const playing = host ? hostHold === null && track.playing : localPause === null;
+      const card = byId('musicCard');
+      const setText = (id, text) => {
+        if (byId(id).textContent !== text) byId(id).textContent = text;
+      };
+      const paused = host ? hostHold !== null : !playing;
+      const label = host ? (paused ? '恢复同步' : '暂停同步') : paused ? '播放' : '暂停';
+      if (activeLrc === null || byId('playTrack').title !== label || card.classList.contains('playing') !== Boolean(playing) ||
+          byId('trackTitle').textContent !== track.title || byId('trackArtist').textContent !== (track.artist || '')) {
+        card.dataset.track = host || focus ? musicMode : trackIndex;
+        card.classList.toggle('playing', Boolean(playing));
+        for (const button of byId('musicModes').children) button.setAttribute('aria-pressed', String(button.value === musicMode));
+        setText('trackTitle', track.title);
+        setText('trackArtist', track.artist || '');
+        setText('trackSource', host ? '宿主机同步' : focus ? '番茄专注' : '内置合成器');
+        byId('synthSound').hidden = host || focus;
+        byId('playTrack').setAttribute('aria-label', label);
+        byId('playTrack').title = label;
+        byId('playGlyph').setAttribute('d', paused ? 'M6 3v18l14-9z' : 'M5 4h5v16H5zM14 4h5v16h-5z');
+      }
+      setText('trackPosition', timeLabel(focus ? Math.ceil(duration - position) : position));
+      setText('trackDuration', duration ? timeLabel(duration) : '--:--');
+      byId('musicProgress').style.transform = 'scaleX(' + (duration ? position / duration : 0) + ')';
+      showLyrics(position, track.lrc || '');
+      if (playing && musicMode === 'demo' && soundOn) playBeat(track, position);
+    }
+
+
     /* ==================== 视图交互、纯享时钟模式、挖孔避让与防烧屏 ==================== */
     function switchTab(tab) {
       currentTab = tab;
       const dash = document.getElementById('oledDashboard');
       dash.setAttribute('data-active-tab', tab);
       dash.classList.remove('zen-clock');
-      document.getElementById('pageTitle').textContent = { overview: '系统总览', docker: '容器运行时', network: '网络接口', clock: '动态时钟' }[tab];
+      document.getElementById('pageTitle').textContent = { overview: '系统总览', docker: '容器运行时', network: '网络接口', clock: '动态时钟', hub: '桌面伴侣' }[tab];
       document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
       document.querySelectorAll('.tab-page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + tab));
+      if (tab === 'hub') {
+        renderPlayer();
+        pollHub();
+      } else stopSynth();
       if (tab === 'docker') refreshDockerView();
       if (tab === 'network') refreshNetworkView();
     }
@@ -3484,7 +4583,7 @@
         dash.classList.remove('zen-clock');
       }
       if (liveApiActive && !panelAwake) {
-        postScreenState({});
+        dashboardRequest(ADAPTER_CONFIG.screenUrl, {}).catch(() => {});
       }
       resetIdleClockTimer();
     }
@@ -3496,6 +4595,7 @@
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         closeInbox();
+        closeControl();
         if (currentTab !== 'clock') switchTab('clock');
       }, sec * 1000);
     }
@@ -3536,6 +4636,7 @@
     }
 
     function setHoleSide(side, syncBackend = true) {
+      if (syncBackend) return changeControl({ flipped: side === 'right' });
       holeSide = side;
       try { localStorage.setItem('munch_flip', side === 'right' ? '1' : '0'); } catch (_) {}
       document.getElementById('oledDashboard').setAttribute('data-hole', side);
@@ -3543,9 +4644,7 @@
       document.getElementById('btnHoleLeft').classList.toggle('active', side === 'left');
       document.getElementById('btnHoleRight').classList.toggle('active', side === 'right');
       document.getElementById('btnFlipScreen').classList.toggle('on', side === 'right');
-      if (syncBackend && liveApiActive) {
-        postScreenState({ flipped: side === 'right' });
-      }
+      byId('oledDashboard').classList.toggle('flipped', side === 'right');
     }
 
     function toggleFlipScreen() {
@@ -3553,11 +4652,8 @@
     }
 
     function sleepPanelNow() {
-      if (liveApiActive) {
-        postScreenState({ sleep_now: true });
-      } else {
-        triggerPixelShift();
-      }
+      closeControl();
+      changeControl({ sleep_now: true });
     }
 
     function toggleGuide() {
@@ -3580,25 +4676,17 @@
     function toggleNightDim() {
       const dim = document.getElementById('oledDashboard').classList.toggle('night-dim');
       document.getElementById('btnNightDim').classList.toggle('on', dim);
-      if (liveApiActive) {
-        postScreenState({ pct: dim ? 12 : 35 });
-      }
+      changeControl({ brightness_pct: dim ? 12 : 35 });
     }
 
     let wakeLockSentinel = null;
-    let wakeLockWanted = true;
+    let wakeLockWanted = false;
     async function acquireWakeLock() {
       if (!wakeLockWanted || !('wakeLock' in navigator)) return;
       try { wakeLockSentinel = await navigator.wakeLock.request('screen'); } catch (_) {}
     }
     function toggleWakeLock() {
-      wakeLockWanted = !wakeLockWanted;
-      document.getElementById('btnWakeLock').classList.toggle('on', wakeLockWanted);
-      if (wakeLockWanted) acquireWakeLock();
-      else if (wakeLockSentinel) { wakeLockSentinel.release().catch(() => {}); wakeLockSentinel = null; }
-      if (liveApiActive) {
-        postScreenState({ always_on: wakeLockWanted });
-      }
+      changeControl({ always_on: !wakeLockWanted });
     }
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && wakeLockWanted) acquireWakeLock();
@@ -3663,10 +4751,12 @@
           dash.style.transformOrigin = '0 0';
           dash.style.transform = `scale(${scale})`;
         }
+        dash.style.setProperty('--hole-width', Math.max(30, Math.ceil(30 / activeDashScale)) + 'px');
         syncCanvasSize();
         return;
       }
       activeDashScale = 1;
+      dash.style.removeProperty('--hole-width');
       dash.style.width = '';
       dash.style.height = '';
       dash.style.transform = '';
@@ -3691,6 +4781,7 @@
       } catch (_) {}
       const ua = navigator.userAgent || '';
       if (/WPE|Cog/i.test(ua)) return true;
+      if (innerWidth >= 800 && innerWidth <= 915 && innerHeight >= 360 && innerHeight <= 412) return true;
       if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return true;
       if ((location.hostname === '127.0.0.1' || location.hostname === '::1' || location.hostname === 'localhost') && /Linux aarch64/i.test(ua)) {
         return true;
@@ -3727,8 +4818,13 @@
         dockEl.style.background = 'radial-gradient(circle at 50% 42%, rgba(112,205,248,0.13), transparent 36%), linear-gradient(160deg, #101b28, #070a12 62%, #0a0b17)';
       }
       LucyLiveSceneEngine.init(texUrl);
-      acquireWakeLock();
+      confirmedControl.flipped = holeSide === 'right';
+      renderControl();
       DashboardDataAdapter.subscribeOverview(renderOverview);
+      if (!DashboardDataAdapter.mock) initHub();
+      setInterval(pollHub, 3000);
+      setInterval(renderPlayer, 100);
+      byId('eventList').addEventListener('scroll', resetIdleClockTimer);
     })();
   </script>
 </body>

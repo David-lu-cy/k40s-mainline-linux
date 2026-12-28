@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
 import re
+import socket
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -37,6 +40,8 @@ def _load_module(name: str, path: Path):
     return mod
 
 
+HELPER = _load_module("munch_control_helper", ROOT / "overlay/usr/local/sbin/munch-control-helper.py")
+PUSH = _load_module("push_host_companion", ROOT / "scripts/push_host_companion.py")
 GUARD = _load_module("munch_charge_guard", ROOT / "overlay/usr/local/sbin/munch-charge-guard.py")
 DASH = _load_module("munch_dashboard", ROOT / "overlay" / "usr" / "local" / "bin" / "munch-dashboard.py")
 MODEM = _load_module("munch_modem_daemon", ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-modem-daemon.py")
@@ -54,7 +59,8 @@ class ChargeGuardTests(unittest.TestCase):
         self.status.parent.mkdir()
         self.status.write_bytes(b"Charging\n")
         self.snapshot = Path(tmp.name) / "run/munch-power/charge_guard.json"
-        self.guard = GUARD.ChargeGuard(self.root, self.snapshot)
+        self.mode = Path(tmp.name) / "charge_mode.json"
+        self.guard = GUARD.ChargeGuard(self.root, self.snapshot, mode_path=self.mode)
         self.measure(50, 350)
 
     def measure(self, pct: int, temp: int) -> None:
@@ -85,6 +91,26 @@ class ChargeGuardTests(unittest.TestCase):
         self.assertEqual(self.status.read_bytes(), b"Charging")
         self.assertEqual(suspend.read_bytes(), b"0\n")
 
+    def test_mode_change_above_resume_and_thermal_hysteresis(self):
+        self.measure(98, 350)
+        self.guard.poll()
+        self.mode.write_bytes(b'{"charge_mode":"travel100"}')
+        self.assertFalse(self.guard.poll()["bypass_active"])
+        self.assertEqual(self.status.read_bytes(), b"Charging")
+        self.mode.write_bytes(b'{"charge_mode":"desk60","stop_pct":65,"resume_pct":40}')
+        self.assertEqual(self.guard.poll()["stop_pct"], 65)
+        self.assertEqual(self.status.read_bytes(), b"Not charging")
+        self.measure(89, 400)
+        self.mode.write_bytes(b'{"charge_mode":"travel100"}')
+        self.assertTrue(self.guard.poll()["bypass_active"])
+        self.measure(89, 390)
+        self.assertFalse(self.guard.poll()["bypass_active"])
+        self.mode.write_bytes(b'{"charge_mode":"desk60"}')
+        self.guard.poll()
+        (self.gauge / "temp").unlink()
+        self.mode.write_bytes(b'{"charge_mode":"travel100"}')
+        self.assertFalse(self.guard.poll()["bypass_active"])
+
     def test_cold_start_and_thermal_stop(self) -> None:
         self.status.write_bytes(b"Not charging\n")
         self.assertEqual(self.guard.poll()["mode"], "bypass")
@@ -112,11 +138,11 @@ class ChargeGuardTests(unittest.TestCase):
             "voltage_now": 4000000, "current_now": -500000, "status": "Not charging",
         }.items():
             (self.gauge / node).write_bytes(str(value).encode())
-        guard = GUARD.ChargeGuard(self.root, self.snapshot, stop_pct=65, resume_pct=40)
+        guard = GUARD.ChargeGuard(self.root, self.snapshot, stop_pct=65, resume_pct=40, mode_path=self.mode)
         with mock.patch.object(GUARD.time, "time", return_value=1234567890):
             guard.poll()
         self.assertEqual(json.loads(self.snapshot.read_bytes()), {
-            "enabled": True, "bypass_active": True, "mode": "bypass", "stop_pct": 65,
+            "enabled": True, "bypass_active": True, "mode": "bypass", "charge_mode": "desk60", "stop_pct": 65,
             "resume_pct": 40, "cycle_count": 123, "health_pct": 71.3, "updated_ts": 1234567890,
         })
         if os.name == "posix":
@@ -195,7 +221,7 @@ class ChargeGuardTests(unittest.TestCase):
             self.assertIn(line, service.splitlines())
         build = (ROOT / "scripts/build_rootfs.sh").read_text(encoding="utf-8").replace("\\\n", "")
         self.assertRegex(build, r"systemctl enable [^\n]*munch-charge-guard\.service")
-        argv = ["guard", "--sysfs-root", str(self.root), "--json-path", str(self.snapshot)]
+        argv = ["guard", "--sysfs-root", str(self.root), "--json-path", str(self.snapshot), "--mode-path", str(self.mode)]
         env = dict(CHARGE_STOP_PCT="55", CHARGE_RESUME_PCT="44", CHARGE_MAX_TEMP_C="35", CHARGE_POLL_SEC="7")
         with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", argv + ["--once"]):
             self.assertEqual(GUARD.main(), 0)
@@ -299,20 +325,315 @@ class WebhookTests(unittest.TestCase):
             self.assertNotIn(secret, str(log.call_args_list))
 
 
+class BypassPatchTests(unittest.TestCase):
+    def test_smb5_patch_counts_and_application(self):
+        path = next((ROOT / "patches/device").glob("0177-*.patch"))
+        source = path.read_text(encoding="utf-8")
+        added = "\n".join(line[1:] for line in source.splitlines() if line.startswith("+"))
+        for text in ("CHGR_CFG2", "CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT", "CHARGING_ENABLE_CMD_BIT, 0",
+                     "WRITE_ONCE(chip->user_charging_disabled, true)", "WRITE_ONCE(chip->user_charging_disabled, false)",
+                     "zone->fcc_ua && !READ_ONCE(chip->user_charging_disabled)", "POWER_SUPPLY_STATUS_NOT_CHARGING",
+                     "chip->gen == SMB5", "power_supply_changed(chip->gauge)", "return -EINVAL;"):
+            self.assertIn(text, added)
+        self.assertEqual(added.count("USBIN_SUSPEND_BIT"), 2)
+        self.assertEqual(added.count("USBIN_SUSPEND_BIT, 0)"), 2)
+        # Rebuild the old hunk contexts at their exact offsets even on CI without a kernel checkout.
+        old = []
+        hunks = re.split(r"(?m)^@@ ", source.split("\n-- \n")[0])[1:]
+        self.assertTrue(hunks)
+        delta = 0
+        for hunk in hunks:
+            header, *lines = hunk.splitlines()
+            start, before, dest, after = map(int, re.match(r"-(\d+),(\d+) \+(\d+),(\d+) @@", header).groups())
+            self.assertEqual(dest, start + delta)
+            delta += after - before
+            context = [line[1:] for line in lines if line.startswith((" ", "-"))]
+            self.assertEqual(len(context), before)
+            self.assertEqual(sum(line.startswith((" ", "+")) for line in lines), after)
+            old.extend([""] * (start - 1 - len(old)))
+            old.extend(context)
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "drivers/power/supply/qcom_smbx.c"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(("\n".join(old) + "\n").encode())
+            check = subprocess.run(["git", "apply", "--check", "--verbose", "--whitespace=error", str(path)],
+                                   cwd=td, capture_output=True, check=True)
+            self.assertNotIn(b"offset", check.stderr.lower())
+
+
+class HelperTests(unittest.TestCase):
+    def test_hardware_modes_and_push_loopback(self):
+        HELPER._self_test()
+        PUSH.self_test()
+
+    def test_frequency_fallback_and_shared_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hw = HELPER.Hardware(root)
+            cpu = root / "sys/devices/system/cpu/cpufreq"
+            for n in (0, 4, 7):
+                policy = cpu / f"policy{n}"
+                policy.mkdir(parents=True)
+                (policy / "cpuinfo_max_freq").write_bytes(b"3000000")
+            hw.apply({"perf_mode": "powersave"})
+            self.assertEqual([int((cpu / f"policy{n}/scaling_max_freq").read_bytes()) for n in (0, 4, 7)],
+                             [3000000, 1996800, 1478400])
+            gauge = hw.guard.root / "bq27z561-0"
+            gauge.mkdir(parents=True)
+            charger = hw.guard.root / "pm8150b-charger/status"
+            charger.parent.mkdir()
+            charger.write_bytes(b"Charging")
+            (gauge / "capacity").write_bytes(b"98")
+            (gauge / "temp").write_bytes(b"350")
+            service = GUARD.ChargeGuard(hw.guard.root, hw.guard.json_path, mode_path=hw.guard.mode_path)
+            self.assertTrue(service.poll()["bypass_active"])
+            hw.apply({"charge_mode": "travel100"})
+            self.assertFalse(service.poll()["bypass_active"])
+            self.assertEqual(charger.read_bytes(), b"Charging")
+            hw.apply({"charge_mode": "desk60"})
+            self.assertTrue(service.poll()["bypass_active"])
+            self.assertEqual(charger.read_bytes(), b"Not charging")
+
+    def test_service_isolation(self):
+        units = ROOT / "overlay/etc/systemd/system"
+        dash = (units / "munch-dashboard.service").read_text(encoding="utf-8")
+        for entry in ("User=munch-dash", "Wants=munch-control-helper.service", "NoNewPrivileges=yes",
+                      "ProtectSystem=strict", "PrivateTmp=yes"):
+            self.assertIn(entry, dash)
+        helper = (units / "munch-control-helper.service").read_text(encoding="utf-8")
+        for entry in ("User=root", "RuntimeDirectory=munch-control", "RuntimeDirectoryMode=0755",
+                      "RestrictAddressFamilies=AF_UNIX"):
+            self.assertIn(entry, helper)
+        self.assertIn("munch-control-helper.service", (ROOT / "scripts/build_rootfs.sh").read_text(encoding="utf-8"))
+
+    def test_unix_socket_whitelist(self):
+        with tempfile.TemporaryDirectory() as td:
+            hw = HELPER.Hardware(Path(td))
+            path = str(Path(td) / "control.sock")
+            family = getattr(socket, "AF_UNIX", 1)
+            with socket.socket(family) as server:
+                if os.name == "nt":
+                    # CPython on Windows lacks AF_UNIX address conversion. Use native Winsock.
+                    ws = ctypes.windll.ws2_32
+                    addr = struct.pack("<H", family) + os.fsencode(path) + b"\0"
+                    self.assertEqual(ws.bind(ctypes.c_size_t(server.fileno()), addr, len(addr)), 0)
+                    ws.accept.restype = ctypes.c_size_t
+                else:
+                    server.bind(path)
+                server.listen()
+                for fields, ok in [({"torch": True}, True), ({"command": "id"}, False),
+                                   ({"always_on": True}, False), ({"torch": 1}, False)]:
+                    with socket.socket(family) as client:
+                        if os.name == "nt":
+                            self.assertEqual(ws.connect(ctypes.c_size_t(client.fileno()), addr, len(addr)), 0)
+                            fd = ws.accept(ctypes.c_size_t(server.fileno()), None, None)
+                            peer = socket.socket(family, fileno=fd)
+                        else:
+                            client.connect(path)
+                            peer, _ = server.accept()
+                        client.settimeout(2)
+                        client.sendall(json.dumps(fields).encode() + b"\n")
+                        hw.handle(peer)
+                        result = DASH.control.receive(client)
+                        self.assertIs(result["ok"], ok)
+                        if ok:
+                            self.assertFalse(result["control"]["torch_supported"])
+            if os.name == "posix":
+                self.assertEqual(hw.state_path.stat().st_mode & 0o777, 0o644)
+
+
+class DashboardControlTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        self.hw = HELPER.Hardware(root)
+        self.enterContext(mock.patch.object(DASH, "STATE_HUB_JSON", root / "hub.json"))
+        self.enterContext(mock.patch.object(DASH.control, "STATE_PATH", self.hw.state_path))
+        self.request = self.enterContext(mock.patch.object(DASH.control, "request", side_effect=self.hw.apply))
+        self.enterContext(mock.patch.object(DASH.ScreenGuard, "_find_backlight", return_value=None))
+        guard = DASH.ScreenGuard(root / "screen")
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), DASH.make_handler(guard, DASH.MetricsCollector(), lambda: "auth"))
+        self.url = f"http://127.0.0.1:{srv.server_port}"
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, args=(0.03,), daemon=True).start()
+
+    def call(self, path, body=None, status=200, **headers):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + "/api/" + path, data, {"Content-Type": "application/json", **headers})
+        try:
+            response = urllib.request.urlopen(req, timeout=4)
+        except urllib.error.HTTPError as exc:
+            response = exc
+        with response:
+            self.assertEqual(response.code, status)
+            self.assertEqual(response.headers.get_content_type(), "application/json")
+            return json.loads(response.read())
+
+    def test_auth_validation_and_snapshot(self):
+        for endpoint in ("control", "hub"):
+            for origin in ("https://evil.invalid", self.url + "@example.com", "http://localhost:8888"):
+                self.call(endpoint, {}, 401, Origin=origin)
+            self.call(endpoint, [], 401, **{"Sec-Fetch-Site": "cross-site"})
+            with mock.patch.object(DASH, "is_loopback_addr", return_value=False):
+                self.call(endpoint, {}, 401)
+                self.call(endpoint, {}, 401, Authorization="Bearer wrong")
+            self.call(endpoint, [], 400)
+        for invalid in ({"brightness_pct": 4}, {"brightness_pct": 101}, {"brightness_pct": 5.5},
+                        {"charge_mode": []}, {"perf_mode": "turbo"}, {"torch": "yes"}, {"sleep_now": 1},
+                        {"always_on": False, "unknown": "x"}, {"torch": True, "charge_mode": "invalid"}):
+            self.call("control", invalid, 400)
+        self.request.assert_not_called()
+        result = self.call("control", {"brightness_pct": 65, "torch": True, "flipped": True,
+                                       "always_on": True}, Origin=self.url)
+        self.assertEqual(result, {"ok": True, "control": {
+            "brightness_pct": 65, "perf_mode": "balanced", "charge_mode": "desk60", "torch": False,
+            "torch_supported": False, "flipped": True, "always_on": True,
+        }})
+        self.assertEqual(self.call("stats")["control"], result["control"])
+        with mock.patch.object(DASH, "is_loopback_addr", return_value=False):
+            result = self.call("control", {"sleep_now": True}, Authorization="Bearer auth")
+        self.assertFalse(result["control"]["always_on"])
+        self.assertFalse(self.call("stats")["screen"]["awake"])
+
+    def test_companion_to_dashboard(self):
+        folder = DASH.STATE_HUB_JSON.parent
+        media = folder / "player.json"
+        media.write_bytes(b'{"title":"Demo","position_sec":2.5,"playing":false}')
+        self.call("hub", {"profile": {"name": "local"}, "events": []})
+        with mock.patch.object(DASH, "STATE_CUSTOM_JSON", folder / "custom.json"):
+            self.assertEqual(PUSH.main(["--once", "--token", "auth", "--url", self.url,
+                                        "--media-file", str(media)]), 0)
+            self.assertEqual(len(self.call("stats")["custom"]), 3)
+        state = self.call("hub")
+        self.assertEqual(state["profile"]["name"], "local")
+        self.assertEqual(state["events"], [])
+        self.assertEqual(state["player"]["source"], "host")
+        self.assertEqual(state["player"]["position_sec"], 2.5)
+
+    def test_partial_hub(self):
+        default = self.call("hub", Origin="http://example.invalid")
+        self.assertEqual(default["profile"]["name"], "Lucy")
+        event = {"id": "test", "title": "Demo", "date": "2027-02-01", "tag": "Lab"}
+        before = self.call("hub", {"profile": {"status": "<b>text</b>", "name": "x"*500}, "events": [event]},
+                           Origin=self.url)
+        self.assertEqual(len(before["profile"]["name"]), 160)
+        self.assertEqual(before["profile"]["status"], "<b>text</b>")
+        with mock.patch.object(DASH, "is_loopback_addr", return_value=False):
+            result = self.call("hub", {"player": {"source": "host", "title": "Live", "lrc": "歌词"}},
+                               Authorization="Bearer auth")
+        self.assertEqual(result["profile"], before["profile"])
+        self.assertEqual(result["events"], [event])
+        self.assertEqual(result["player"]["title"], "Live")
+        self.assertGreater(result["updated_ts"], 0)
+        for bad in ({"profile": []}, {"events": [1]}, {"events": [event | {"date": "2027-02-29"}]},
+                    {"player": {"playing": 1}}, {"player": {"position_sec": -1}}, {"profile": {"tags": [False]}}):
+            self.call("hub", bad, 400)
+        self.assertEqual(self.call("hub"), result)
+        DASH.STATE_HUB_JSON.write_bytes(b"{broken")
+        self.assertEqual(self.call("hub"), default)
+
+
+class AuditTests(unittest.TestCase):
+    def test_evdev_discard_retry_and_wake(self):
+        guard = mock.Mock()
+        guard.touch_wake.return_value = True
+        changed = mock.Mock()
+        with (mock.patch.object(DASH.glob, "glob", return_value=["a", "b", "c", "d"]),
+              mock.patch.object(DASH.os, "O_NONBLOCK", 2048, create=True),
+              mock.patch.object(DASH.os, "open", side_effect=[1, 2, 3, 4, 5, 6]) as opened,
+              mock.patch.object(DASH.os, "close") as closed,
+              mock.patch.object(DASH.os, "read", side_effect=[b"", OSError(5, "EIO"), BlockingIOError(),
+                                                             InterruptedError(), b"event"]),
+              mock.patch.object(DASH.time, "monotonic", side_effect=[0, 0, 0, 5, 10]),
+              mock.patch.object(DASH.select, "select", side_effect=[
+                  ([1, 2, 3, 4], [], []), ([3], [], []), KeyboardInterrupt(),
+              ]) as select, self.assertRaises(KeyboardInterrupt)):
+            DASH.ScreenGuard._evdev_wake_loop(guard, changed)
+        self.assertEqual(closed.call_args_list, [mock.call(1), mock.call(2)])
+        self.assertEqual([call.args[0] for call in select.call_args_list], [[1, 2, 3, 4], [3, 4], [3, 4, 5, 6]])
+        self.assertEqual(opened.call_count, 6)
+        guard.touch_wake.assert_called_once()
+        changed.assert_called_once()
+
+    def modem(self):
+        self.enterContext(mock.patch.object(MODEM, "QrtrRuntime"))
+        self.enterContext(mock.patch.object(MODEM.ModemDaemon, "_load_inbox"))
+        daemon = MODEM.ModemDaemon("test", 1400)
+        daemon._publish_status_json = mock.Mock()
+        daemon._query_nas_status = mock.Mock(return_value={"registered": False})
+        return daemon
+
+    def test_sim_absent_retry_and_nas_rate(self):
+        daemon = self.modem()
+        with (mock.patch.object(MODEM.time, "monotonic") as clock,
+              mock.patch.object(MODEM, "run_cmd", return_value=(0, "Card status: 'absent'")) as uim):
+            for step in range(150):
+                clock.return_value = 600 + step / 5
+                daemon._tick_network_and_ipv6()
+            self.assertTrue(daemon.sim_absent)
+            self.assertEqual(daemon._query_nas_status.call_count, 1)
+            uim.return_value = (0, "Card status: 'absent'\nCard status: 'present'")
+            for step in range(50):
+                clock.return_value = 630 + step / 5
+                daemon._tick_network_and_ipv6()
+            self.assertFalse(daemon.sim_absent)
+            self.assertEqual(daemon._query_nas_status.call_count, 6)
+            self.assertEqual(uim.call_count, 2)
+            uim.return_value = (1, "error")
+            self.assertFalse(MODEM.no_sim(3))
+
+    def test_stall_thresholds_and_reset(self):
+        detector = MODEM.DataStallDetector()
+        for sample in [(0, 0, 0), (30, 4, 0), (60, 8, 0), (89, 12, 0), (90, 13, 1),
+                       (120, 17, 1), (150, 21, 1), (180, 24, 1)]:
+            self.assertFalse(detector.sample(*sample))
+        self.assertTrue(detector.sample(210, 25, 1))
+        self.assertFalse(detector.sample(240, 1, 1))
+        self.assertFalse(detector.sample(360, 15, 1))
+
+    def test_stall_redial_ipv4_and_ipv6(self):
+        daemon = self.modem()
+        old = {"ifname": "rmnet_data0", "fd": 40}
+        new = old | {"fd": 41}
+        daemon.v6_bearer = old
+        daemon._query_nas_status.return_value = {"registered": True}
+        daemon.wds_target = (3, 4)
+        with (mock.patch.object(MODEM.time, "monotonic") as clock,
+              mock.patch.object(MODEM, "close_wds_bearer") as close,
+              mock.patch.object(MODEM, "open_wds_bearer", return_value=new) as redial,
+              mock.patch.object(MODEM, "run_cmd", return_value=(0, "")) as reload_cmd,
+              mock.patch.object(MODEM, "log") as log,
+              mock.patch.object(Path, "read_text", side_effect=["1", "5", "5", "5", "9", "5", "13", "5"])):
+            for now in (600, 630, 660, 690):
+                clock.return_value = now
+                daemon._tick_network_and_ipv6()
+            close.assert_called_once_with(daemon.rt, old)
+            redial.assert_called_once()
+            self.assertIs(daemon.v6_bearer, new)
+            reload_cmd.assert_called_once_with(["systemctl", "--no-block", "reload", "munch-modem.service"])
+            self.assertIn("stall", log.call_args.args[0])
+
+
 class PipelineV2SelfCheckTests(unittest.TestCase):
     def test_unix_lf_line_endings(self) -> None:
         checked = 0
-        for ext in ("*.sh", "*.py", "*.yml", "*.service", "*.conf", "*.rules", "*.json", "*.xml", ".gitattributes"):
-            for path in ROOT.rglob(ext):
-                if ".git" in path.parts:
-                    continue
-                self.assertNotIn(b"\r", path.read_bytes(), f"CRLF detected in {path.relative_to(ROOT)}")
-                checked += 1
+        for path in ROOT.rglob("*"):
+            if {".git", ".ruff_cache", "__pycache__", "build", ".venv"} & set(path.relative_to(ROOT).parts):
+                continue
+            if path.is_file():
+                data = path.read_bytes()
+                if b"\0" not in data:
+                    self.assertFalse(b"\r" in data, f"CR detected in {path.relative_to(ROOT)}")
+                    checked += 1
         self.assertGreaterEqual(checked, 20)
 
     def test_python_scripts_ast_valid(self) -> None:
         for py in [
-            ROOT / "overlay/usr/local/lib/munch/munch_power.py",
+            *sorted((ROOT / "overlay/usr/local/lib/munch").glob("*.py")),
+            ROOT / "overlay/usr/local/sbin/munch-control-helper.py",
+            ROOT / "scripts/push_host_companion.py",
             ROOT / "overlay/usr/local/sbin/munch-charge-guard.py",
             ROOT / "overlay" / "usr" / "local" / "bin" / "munch-dashboard.py",
             ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-docker-stats.py",
@@ -483,7 +804,13 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
         self.assertIn("lint-and-test:", wf)
         self.assertIn("build-kernel:", wf)
         self.assertIn("build-base-rootfs:", wf)
-        self.assertNotIn("github.run_id", wf)
+        key = "munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh', 'patches/**') }}-"
+        tree = key + "${{ steps.ksha.outputs.sha }}-"
+        self.assertIn("key: " + tree + "${{ github.run_id }}", wf)
+        self.assertIn("restore-keys: |\n            " + tree + "\n            " + key + "\n            munch-74-ccache-", wf)
+        for setting in ("CCACHE_DIR: /home/runner/.ccache", "path: /home/runner/.ccache",
+                        'mkdir -p "$CCACHE_DIR"', "ccache -p", "ccache -s"):
+            self.assertIn(setting, wf)
 
         uefi_sh = (ROOT / "scripts" / "build_uefi_and_efi_super.sh").read_text(encoding="utf-8")
         self.assertIn("truncate -s 512M", uefi_sh)

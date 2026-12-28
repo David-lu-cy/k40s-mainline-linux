@@ -109,8 +109,8 @@ def _format_bytes(size: int) -> str:
     for unit in "KMGT":
         value /= 1024
         if value < 1024:
-            break
-    return f"{value:.1f}{unit}"
+            return f"{value:.1f}{unit}"
+    return f"{value:.1f}T"
 
 
 def _net_io(pid: int | None, proc_root: Path, scope: Path) -> str:

@@ -167,17 +167,47 @@ fastboot reboot
 ## 七、内核原子升级与救砖回退原厂 Android 指南
 
 ### 7.1 已刷机设备升级内核（保留 `userdata` 数据）
-每次更新 `super` 内核镜像时，**必须同步更新 `/lib/modules/<kver>`**，否则重启后 USB 网卡、Wi-Fi、GPU 与基带模块会因版本失配无法加载：
+升级前核验同一构建的镜像和模块包哈希，确认 `/boot` 挂载的是 MUNCHEFI、空间充足，并备份启动文件及对应模块。不同构建可能共用 `7.4.0+`，回滚也要成套恢复。先检查 `/boot/autoinst/`，避免旧模块包在下次启动时覆盖新模块。
 
-- **方式 A（推荐，利用 `initramfs` `/boot/autoinst/` 原子安装）**：
-  ```bash
-  # 将新编译的 kernel-modules-munch.tar.zst 转为 .tar.gz 放入 /boot/autoinst/，再更新 /boot 内核与 DTB（或进 Fastboot 刷入新 super）
-  zstd -dc kernel-modules-munch.tar.zst | gzip -9 > kernel-modules-munch.tar.gz
-  scp kernel-modules-munch.tar.gz linux@172.16.42.1:/tmp/
-  ssh linux@172.16.42.1 "sudo cp /tmp/kernel-modules-munch.tar.gz /boot/autoinst/ && sync"
-  # 随后重启进 Fastboot 刷入新 munch-efi-super.img，下次启动时 initramfs 会自动解压模块并执行 depmod -a
-  ```
-- **方式 B（GRUB 救援 Shell 应急修复）**：开机在 GRUB 菜单选择 `Redmi K40S USB Rescue Shell (172.16.42.1:23)`，电脑执行 `telnet 172.16.42.1` 即可挂载 `/dev/sda34` 与 `/dev/sda29` 手动修复配置或内核。
+#### 方式 A：在线文件级原子升级（推荐，保留现有 `/boot` 与 `userdata`）
+
+将同构建的 `munch-efi-super.img` 只读挂载到 `/mnt/new-efi`，在模块包所在目录执行以下 Bash 命令。使用归档中实际的内核版本运行 depmod。逐文件在同一文件系统内重命名，最后替换 Image，整个升级过程需保持供电。中途出错请恢复备份后再重启。
+
+```bash
+set -euo pipefail
+mountpoint -q /boot
+mountpoint -q /mnt/new-efi
+pkg=kernel-modules-munch.tar.zst
+kver=$(tar --zstd -tf "$pkg" | awk -F/ '$1=="usr" && $2=="lib" && $3=="modules" && $4!="" {print $4}' | sort -u)
+[[ -n "$kver" && "$kver" != *$'\n'* ]]
+sudo tar --zstd -xf "$pkg" -C /
+sudo depmod -a "$kver"
+sudo cp /boot/boot/Image /boot/boot/Image.prev
+cd /mnt/new-efi
+for file in boot/sm8250-xiaomi-munch{,-host}.dtb boot/initramfs.cpio.gz EFI/BOOT/* boot/Image; do
+  sudo cp "$file" "/boot/$file.new"
+  sudo mv -f "/boot/$file.new" "/boot/$file"
+done
+sync
+sudo reboot
+```
+
+#### 方式 B：Fastboot 整刷 `super` 镜像
+
+**`munch-efi-super.img` 是新建的 FAT32 文件系统。整刷 `super` 会清空旧 `/boot/autoinst/` 中预放的模块包。** 保留 `userdata` 时，优先在进入 Fastboot 前按方式 A 解压同构建模块至 `/`，运行 `depmod -a "$kver"` 并 `sync`，再在宿主机执行 `fastboot flash super munch-efi-super.img`。
+
+若已整刷且系统能启动，将同构建模块包放到**新**分区。initramfs 只识别 gzip 归档，请在设备上执行以下命令，再重启触发安装和 depmod。
+
+```bash
+set -euo pipefail
+sudo mkdir -p /boot/autoinst
+zstd -dc kernel-modules-munch.tar.zst | gzip -9 | sudo tee /boot/autoinst/modules.tmp >/dev/null
+sudo mv /boot/autoinst/modules.{tmp,tar.gz}
+sync
+sudo reboot
+```
+
+若模块失配导致无法正常启动，可从 GRUB 进入 USB Rescue Shell，挂载根分区和 EFI 分区后恢复配套文件。
 
 ### 7.2 回退原厂 MIUI / HyperOS（救砖指南）
 由于本项目未改动 GPT 分区表，且未触碰 `xbl`、`abl`、`tz`、`modem`、`persist` 与 `mdm1m9kefs*` 校准分区，随时可无损刷回原厂系统：

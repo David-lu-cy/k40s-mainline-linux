@@ -163,6 +163,7 @@ systemctl enable \
   munch-usb-gadget.service \
   munch-usb-dhcp.service \
   munch-charge-guard.service \
+  munch-control-helper.service \
   munch-dashboard.service \
   munch-tqftpserv-v3.service \
   munch-modem-poweroff.service

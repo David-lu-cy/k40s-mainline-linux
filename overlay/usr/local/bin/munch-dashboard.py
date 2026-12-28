@@ -20,8 +20,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "munch"))
-import munch_power as power  # noqa: E402
+import munch_control as control
+import munch_hub as hub
+import munch_power as power
 
+STATE_HUB_JSON = Path("/var/lib/munch-dashboard/hub.json")
 CHARGE_GUARD_JSON = Path("/run/munch-power/charge_guard.json")
 PORT = int(os.environ.get("MUNCH_DASH_PORT", "8090"))
 BIND_HOST = os.environ.get("MUNCH_DASH_BIND", "::")
@@ -123,7 +126,7 @@ class ScreenGuard:
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_file.with_suffix(".tmp")
-            tmp.write_text(f"{1 if awake else 0} {1 if flipped else 0} {1 if WLOPM_ENABLED else 0}\n", encoding="utf-8")
+            tmp.write_bytes(f"{int(awake)} {int(flipped)} {int(WLOPM_ENABLED)}\n".encode())
             os.chmod(tmp, 0o644)
             os.replace(tmp, self.state_file)
         except OSError:
@@ -212,35 +215,65 @@ class ScreenGuard:
                 on_change()
 
     def _evdev_wake_loop(self, on_change=None) -> None:
-        fds: list[int] = []
+        fds: dict[int, str] = {}
+        retry_at: dict[str, float] = {}
+        next_scan = 0.0
+
+        def discard(fd):
+            retry_at[fds.pop(fd)] = time.monotonic() + 10
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
         while True:
-            if not fds:
+            now = time.monotonic()
+            if now >= next_scan:
+                next_scan = now + 5
+                retry_at = {p: t for p, t in retry_at.items() if t > now}
                 for ev in glob.glob("/dev/input/event*"):
+                    if ev in fds.values() or ev in retry_at:
+                        continue
                     try:
-                        fds.append(os.open(ev, os.O_RDONLY | os.O_NONBLOCK))
+                        fds[os.open(ev, os.O_RDONLY | os.O_NONBLOCK)] = ev
                     except OSError:
-                        pass
+                        retry_at[ev] = now + 10
             if not fds:
                 time.sleep(5.0)
                 continue
             try:
-                r, _, _ = select.select(fds, [], [], 3.0)
-                if r:
-                    for fd in r:
-                        try:
-                            os.read(fd, 512)
-                        except OSError:
-                            pass
-                    if self.touch_wake() and on_change:
-                        on_change()
-            except Exception:
-                for fd in fds:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                fds = []
-                time.sleep(2.0)
+                ready, _, _ = select.select(list(fds), [], [], 3.0)
+            except InterruptedError:
+                continue
+            except (ValueError, OSError):
+                for fd in list(fds):
+                    discard(fd)
+                continue
+            activity = False
+            for fd in ready:
+                try:
+                    data = os.read(fd, 512)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    data = b""
+                if data:
+                    activity = True
+                else:
+                    discard(fd)
+            if activity and self.touch_wake() and on_change:
+                on_change()
+
+
+def control_snapshot(screen: dict) -> dict:
+    hw = power.read_object(control.STATE_PATH)
+    return {
+        "perf_mode": hw.get("perf_mode", "balanced"),
+        "charge_mode": hw.get("charge_mode", "desk60"),
+        "torch": hw.get("torch", False),
+        "torch_supported": hw.get("torch_supported", False),
+        **{key: screen[key] for key in ("brightness_pct", "always_on", "flipped")},
+    }
 
 
 class MetricsCollector:
@@ -790,6 +823,7 @@ class MetricsCollector:
         return custom, sms
 
     def _encode_snapshots_unlocked(self, snap: dict) -> None:
+        snap["control"] = control_snapshot(snap["screen"])
         self._latest_dict = snap
         self._full_bytes = json.dumps(snap, ensure_ascii=False).encode("utf-8")
         pub = dict(snap)
@@ -902,6 +936,8 @@ HTML_PAGE = load_html_bytes().decode("utf-8", errors="replace")
 
 
 def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=load_auth_token):
+    control_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
             return
@@ -932,17 +968,19 @@ def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=l
             if not auth.startswith("Bearer "):
                 return False
             provided = auth[7:].strip()
-            return bool(provided) and hmac.compare_digest(provided, expected)
+            return bool(provided) and hmac.compare_digest(provided.encode(), expected.encode())
 
         def _is_trusted_local_kiosk(self) -> bool:
             if not is_loopback_addr(self.client_address[0]):
                 return False
-            if self.headers.get("Sec-Fetch-Site", "") == "cross-site":
+            if self.headers.get("Sec-Fetch-Site", "") not in ("", "none", "same-origin"):
                 return False
-            origin = self.headers.get("Origin", "")
-            if origin and not origin.startswith(("http://127.0.0.1:", "http://[::1]:", "http://localhost:")):
+            host = self.headers.get("Host", "")
+            port = self.server.server_port
+            if host not in (f"127.0.0.1:{port}", f"[::1]:{port}", f"localhost:{port}"):
                 return False
-            return True
+            origins = self.headers.get_all("Origin", [])
+            return not origins or origins == [f"http://{host}"]
 
         def do_GET(self) -> None:
             clean_path = self.path.split("?", 1)[0]
@@ -952,6 +990,8 @@ def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=l
                 include_sms = self._has_valid_token() or self._is_trusted_local_kiosk()
                 raw = collector.get_cached_bytes(include_sms=include_sms, guard=guard)
                 self._send_raw(raw, "application/json; charset=utf-8", code=200)
+            elif clean_path == "/api/hub":
+                self._send_json(hub.load(STATE_HUB_JSON))
             elif clean_path.startswith("/static/"):
                 fname = clean_path[len("/static/") :]
                 mime = STATIC_MIME_TYPES.get(fname)
@@ -964,32 +1004,58 @@ def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=l
                 self._send_raw(load_html_bytes(), "text/html; charset=utf-8", code=200)
 
         def do_POST(self) -> None:
-            ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-            if ctype != "application/json":
-                self._send_json({"error": "Content-Type must be application/json"}, 415)
-                return
-
-            raw_cl = self.headers.get("Content-Length", "0")
+            path = self.path.split("?", 1)[0]
+            protected = path in ("/api/control", "/api/hub")
+            unauthorized = protected and not (self._has_valid_token() or self._is_trusted_local_kiosk())
             try:
-                n = int(raw_cl)
+                n = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                self._send_json({"error": "invalid Content-Length"}, 400)
+                n = -1
+            # Drain bounded bodies before closing HTTP/1.0, including rejected
+            # requests. Unread bytes can reset the connection and lose the 401.
+            payload = self.rfile.read(n) if 0 < n <= MAX_POST_BYTES else b""
+            if unauthorized:
+                self._send_json({"error": "Bearer token required"}, 401)
                 return
             if n < 0:
-                self._send_json({"error": "negative Content-Length"}, 400)
+                self._send_json({"error": "invalid Content-Length"}, 400)
                 return
             if n > MAX_POST_BYTES:
                 self._send_json({"error": f"payload exceeds {MAX_POST_BYTES} bytes"}, 413)
                 return
-
+            ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json({"error": "Content-Type must be application/json"}, 400 if protected else 415)
+                return
             try:
-                payload = self.rfile.read(n).decode("utf-8") if n > 0 else "{}"
-                body = json.loads(payload or "{}")
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                body = json.loads(payload.decode("utf-8"))
+            except (ValueError, RecursionError):
                 self._send_json({"error": "malformed JSON body"}, 400)
                 return
 
-            if self.path.startswith("/api/screen"):
+            if protected:
+                try:
+                    if path == "/api/hub":
+                        result = hub.update(STATE_HUB_JSON, body)
+                    else:
+                        control.validate(body, allow_screen=True)
+                        with control_lock:
+                            hardware = {k: body[k] for k in control.HARDWARE & body.keys()}
+                            if hardware:
+                                control.request(hardware)
+                            if control.SCREEN & body.keys() or "brightness_pct" in body:
+                                guard.set_state(always_on=body.get("always_on"), pct=body.get("brightness_pct"),
+                                                sleep_now=body.get("sleep_now", False), flipped=body.get("flipped"))
+                            collector.refresh_fast_fields(guard)
+                            result = {"ok": True, "control": control_snapshot(guard.status())}
+                except (TypeError, ValueError):
+                    self._send_json({"error": "invalid parameters"}, 400)
+                    return
+                except OSError:
+                    self._send_json({"error": "service unavailable"}, 503)
+                    return
+                self._send_json(result)
+            elif self.path.startswith("/api/screen"):
                 if not (self._has_valid_token() or self._is_trusted_local_kiosk()):
                     self._send_json({"error": "Bearer token required"}, 401)
                     return
@@ -1020,7 +1086,7 @@ def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=l
                     return
                 STATE_CUSTOM_JSON.parent.mkdir(parents=True, exist_ok=True)
                 tmp = STATE_CUSTOM_JSON.with_suffix(".tmp")
-                tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.write_bytes(json.dumps(items, ensure_ascii=False, indent=2).encode())
                 os.replace(tmp, STATE_CUSTOM_JSON)
                 collector.refresh_fast_fields(guard)
                 self._send_json({"ok": True, "count": len(items)})
