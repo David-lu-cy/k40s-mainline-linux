@@ -1,35 +1,70 @@
 * {
-  font-family: "Noto Sans CJK SC", sans-serif;
+  font-family: "Noto Sans CJK SC", "FontAwesome", "Font Awesome 6 Free", "Font Awesome 5 Free", sans-serif;
   font-size: 13px;
   font-weight: 500;
   min-height: 0;
 }
 
 window#waybar {
-  color: #f4f6ff;
-  background: linear-gradient(to bottom, rgba(48, 53, 68, 0.89), rgba(19, 22, 32, 0.80));
-  border: 1px solid rgba(255, 255, 255, 0.17);
-  border-radius: 12px;
+  color: #e3e8f3;
+  background: linear-gradient(to bottom, rgba(48, 54, 70, 0.92), rgba(21, 25, 36, 0.84));
+  border: 1px solid rgba(220, 232, 255, 0.18);
+  border-radius: 16px;
   box-shadow: inset 0 1px rgba(255, 255, 255, 0.08);
 }
 
-#custom-hostname, #custom-battery, #clock, #memory, #custom-network {
+#custom-hostname, #custom-launcher, #custom-term, #custom-browser,
+#custom-files, #custom-editor, #custom-monitor, #custom-dashboard,
+#cpu, #custom-temperature, #memory, #custom-network, #custom-battery, #clock {
+  margin: 4px 0;
+  padding: 0 6px;
+  border-radius: 14px;
+  transition: background-color 140ms ease-in-out;
+}
+
+#custom-hostname, #clock {
+  color: #ffffff;
+  font-weight: bold;
   padding: 0 10px;
 }
 
-#custom-hostname, #custom-battery {
-  margin: 3px;
-  border-radius: 9px;
-  background-color: rgba(255, 255, 255, 0.09);
+#custom-hostname {
+  margin-left: 4px;
+  margin-right: 3px;
+  background-color: rgba(95, 158, 255, 0.26);
 }
 
-#custom-hostname, #clock { font-weight: bold; }
-#custom-hostname { color: #bddbff; }
-#cpu { padding-left: 6px; }
-#custom-temperature { color: #ffd3a3; }
-#custom-battery { color: #a4f3ce; }
-#custom-network { color: #dae6ff; }
-#custom-hostname:hover, #custom-network:hover {
-  background-color: rgba(255, 255, 255, 0.16);
-  border-radius: 9px;
+#custom-launcher, #custom-term, #custom-browser, #custom-files,
+#custom-editor, #custom-monitor, #custom-dashboard {
+  background-color: rgba(230, 237, 255, 0.075);
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.06);
 }
+
+#custom-launcher { color: #d5c1ff; }
+#custom-term, #custom-monitor { color: #abe9cd; }
+#custom-browser, #custom-files { color: #9ad6ff; }
+#custom-editor, #custom-temperature { color: #ffda9c; }
+#custom-dashboard { color: #ffbac5; }
+#custom-network { color: #bedaff; }
+#custom-battery {
+  color: #a6f2ce;
+  background-color: rgba(74, 196, 140, 0.12);
+  padding: 0 8px;
+}
+
+#custom-hostname:hover, #custom-launcher:hover, #custom-term:hover,
+#custom-browser:hover, #custom-files:hover, #custom-editor:hover,
+#custom-monitor:hover, #custom-dashboard:hover,
+#cpu:hover, #memory:hover, #custom-network:hover {
+  color: #ffffff;
+  background-color: rgba(122, 175, 255, 0.32);
+}
+
+tooltip {
+  color: #f2f2f7;
+  background-color: #252936;
+  border: 1px solid #535c70;
+  border-radius: 10px;
+}
+
+tooltip label { padding: 4px 8px; }

@@ -7,10 +7,24 @@
     <item label="应用启动器 (Fuzzel)">
       <action name="Execute" command="fuzzel" />
     </item>
-    <item label="系统监控 (Btop)">
-      <action name="Execute" command="foot -T btop btop" />
+    <separator />
+    <item label="网页浏览器 (Chromium)">
+      <action name="Execute" command="/usr/local/bin/munch-browser" />
     </item>
-    <item label="本机仪表盘 (:8090)">
+    <item label="文件管理器 (PCManFM)">
+      <action name="Execute" command="pcmanfm" />
+    </item>
+    <item label="文本编辑器 (Mousepad)">
+      <action name="Execute" command="mousepad" />
+    </item>
+    <item label="系统监控 (btop)">
+      <action name="Execute" command="foot -e btop" />
+    </item>
+    <separator />
+    <item label="K40S 控制台 (:8090)">
+      <action name="Execute" command="/usr/local/bin/munch-browser http://127.0.0.1:8090" />
+    </item>
+    <item label="用默认浏览器打开仪表盘">
       <action name="Execute" command="xdg-open http://127.0.0.1:8090" />
     </item>
     <separator />

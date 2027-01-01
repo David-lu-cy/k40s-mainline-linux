@@ -1,0 +1,380 @@
+#!/usr/bin/python3
+"""Manage the K40S USB NCM link, CPU steering and optional IPv4 sharing."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+
+IFACE = "usb0"
+CIDR = "172.16.42.1/24"
+TABLE = "inet munch_usb_nat"
+# 'add' tolerates an existing table. Delete and recreate it in the same batch
+# so a reload cannot accumulate rules or leave an interval without NAT.
+NFT_SCRIPT = """add table inet munch_usb_nat
+delete table inet munch_usb_nat
+table inet munch_usb_nat {
+  chain forward {
+    type filter hook forward priority filter - 5; policy accept;
+    tcp flags syn / syn,rst tcp option maxseg size set rt mtu;
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    iifname "usb0" oifname != "usb0" masquerade;
+  }
+}
+"""
+
+
+def read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip(" \t\r\n\0")
+    except (OSError, UnicodeError):
+        return ""
+
+
+def read_json(path):
+    try:
+        value = json.loads(read(path))
+        return value if isinstance(value, dict) else {}
+    except ValueError:
+        return {}
+
+
+def atomic_write(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            stream.write((text.rstrip("\n") + "\n").encode("utf-8"))
+        tmp.chmod(0o644)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def valid_mac(mac: str) -> bool:
+    return bool(re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", mac)
+                and not int(mac[:2], 16) & 1 and mac != "00:00:00:00:00:00")
+
+
+def mac_addresses(root: Path = Path("/")) -> tuple[str, str]:
+    overrides = {}
+    for line in read(root / "etc/munch-usb/mac.env").splitlines():
+        key, _, value = line.partition("#")[0].partition("=")
+        value = value.strip().strip("\"'").lower()
+        if key.strip() in ("DEV_ADDR", "HOST_ADDR") and valid_mac(value):
+            overrides[key.strip()] = value
+    identity = read(root / "etc/machine-id")
+    if identity in ("", "uninitialized"):
+        identity = read(root / "proc/device-tree/serial-number") or "munch-usb"
+    prefix = hashlib.sha256(identity.encode()).digest()[:4].hex(":")
+    dev = overrides.get("DEV_ADDR", f"02:{prefix}:01")
+    host = overrides.get("HOST_ADDR", f"02:{prefix}:02")
+    if host == dev:
+        if "DEV_ADDR" not in overrides:
+            dev = f"02:{prefix}:02"
+        else:
+            host = f"02:{prefix}:01" if dev == f"02:{prefix}:02" else f"02:{prefix}:02"
+    return dev, host
+
+
+def cpu_mask(online: str) -> str:
+    """Intersect CPUs 4-6 with Linux cpulist syntax, including hotplug holes."""
+    if not online:
+        return "70"
+    mask = 0
+    for span in online.split(","):
+        start, _, end = span.partition("-")
+        if start.isdecimal() and (end or start).isdecimal():
+            for cpu in (4, 5, 6):
+                if int(start) <= cpu <= int(end or start):
+                    mask |= 1 << cpu
+    return f"{mask:x}"
+
+
+def set_node(path: Path, value: str) -> bool:
+    if not path.exists():
+        return False
+    try:
+        path.write_bytes((value + "\n").encode("ascii"))
+        return True
+    except OSError:
+        return False  # A CPU, queue or managed IRQ can disappear or be read-only.
+
+
+def mode(enabled):
+    return "tethering" if enabled else "routerless"
+
+
+class USBNetwork:
+    def __init__(self, root: Path = Path("/")):
+        self.root = root
+        self.live = root == Path("/") and sys.platform.startswith("linux")
+        self.net = root / "sys/class/net/usb0"
+        self.gadget = root / "sys/kernel/config/usb_gadget/g1"
+        self.runtime = root / "run/munch-usb"
+        self.state = root / "var/lib/munch-usb/state.json"
+        self.snapshot = self.runtime / "status.json"
+        self.reload = self.runtime / "dhcp.reload"
+        self.forward = root / "proc/sys/net/ipv4/ip_forward"
+
+    def run(self, *command, stdin=None, check=False):
+        if not self.live:
+            return ""
+        try:
+            result = subprocess.run(command, input=stdin, text=True, capture_output=True,
+                                    timeout=3, env=dict(os.environ, LC_ALL="C"))
+        except (OSError, subprocess.SubprocessError) as exc:
+            if check:
+                raise RuntimeError(f"{command[0]}: {exc}") from exc
+            return ""
+        if result.returncode and check:
+            raise RuntimeError(f"{' '.join(command)}: {result.stderr.strip()}")
+        return result.stdout.strip() if not result.returncode else ""
+
+    @contextlib.contextmanager
+    def locked(self):
+        self.runtime.mkdir(parents=True, exist_ok=True)
+        with (self.runtime / "mode.lock").open("a") as lock:
+            if self.live:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def tethering(self):
+        return read_json(self.state).get("tethering") is True
+
+    def apply_nat(self, enabled):
+        if enabled:
+            self.run("nft", "-f", "-", stdin=NFT_SCRIPT, check=True)
+            if read(self.forward) != "1" and not set_node(self.forward, "1"):
+                self.run("nft", "delete", "table", "inet", "munch_usb_nat", check=True)
+                raise RuntimeError("Could not enable IPv4 forwarding")
+        else:
+            tables = self.run("nft", "list", "tables", check=True).splitlines()
+            if f"table {TABLE}" in tables:
+                self.run("nft", "delete", "table", "inet", "munch_usb_nat", check=True)
+            # Forwarding is shared with Docker and VPNs. Leave the global switch alone.
+
+    def set_tethering(self, enabled: bool):
+        with self.locked():
+            previous = self.tethering()
+            self.apply_nat(enabled)
+            try:
+                atomic_write(self.state, json.dumps({"tethering": enabled, "mode": mode(enabled)}))
+            except OSError:
+                self.apply_nat(previous)
+                raise
+            self.reload.touch()
+            return self.status()
+
+    def tune(self):
+        if not self.net.exists():
+            return
+        if not set_node(self.net / "tx_queue_len", "2000"):
+            self.run("ip", "link", "set", IFACE, "txqueuelen", "2000")
+        if not self.live or shutil.which("ethtool"):
+            self.run("ethtool", "-K", IFACE, "gro", "on", "gso", "on")
+        if self.qdisc() != "fq":
+            self.run("tc", "qdisc", "replace", "dev", IFACE, "root", "fq")
+        mask = cpu_mask(read(self.root / "sys/devices/system/cpu/online"))
+        if mask == "0":
+            return
+        for pattern in ("queues/rx-*/rps_cpus", "queues/tx-*/xps_cpus"):
+            for node in self.net.glob(pattern):
+                set_node(node, mask)
+        for irq in (self.root / "proc/irq").glob("[0-9]*/dwc3*"):
+            set_node(irq.parent / "smp_affinity", mask)
+
+    def qdisc(self):
+        lines = self.run("tc", "qdisc", "show", "dev", IFACE).splitlines()
+        for line in lines:
+            fields = line.split()
+            if len(fields) > 1 and "root" in fields:
+                return fields[1]
+        return ""
+
+    def up(self):
+        flags = read(self.net / "flags")
+        try:
+            return bool(int(flags, 0) & 1)
+        except ValueError:
+            return read(self.net / "operstate") == "up"
+
+    def ip(self):
+        if not self.net.exists():
+            return ""
+        if self.live:
+            # Probe the primary address and prefix without forking every 400 ms.
+            import fcntl
+            request = struct.pack("256s", IFACE.encode())
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                try:
+                    addr = fcntl.ioctl(sock, 0x8915, request)[20:24]  # SIOCGIFADDR
+                    mask = fcntl.ioctl(sock, 0x891b, request)[20:24]  # SIOCGIFNETMASK
+                    if addr == socket.inet_aton("172.16.42.1") and mask == b"\xff\xff\xff\x00":
+                        return CIDR
+                except OSError:
+                    return ""
+        # Also recognize the management address when it is a secondary IPv4.
+        output = self.run("ip", "-o", "-4", "addr", "show", "dev", IFACE)
+        addresses = re.findall(r"\binet ([0-9.]+/\d+)", output)
+        return CIDR if CIDR in addresses else next(iter(addresses), "")
+
+    def uplink(self):
+        routes = []
+        for line in read(self.root / "proc/net/route").splitlines():
+            fields = line.split()
+            if len(fields) < 8 or fields[1] != "00000000" or fields[7] != "00000000":
+                continue
+            try:
+                if fields[0] not in (IFACE, "lo") and int(fields[3], 16) & 1:
+                    routes.append((int(fields[6]), fields[0]))
+            except ValueError:
+                continue
+        if routes:
+            return min(routes)[1]
+        for pattern in ("rmnet_data*", "wl*"):
+            for path in sorted(self.net.parent.glob(pattern)):
+                carrier = read(path / "carrier")
+                if carrier == "1" or (not carrier and read(path / "operstate") == "up"):
+                    return path.name
+        return ""
+
+    def udc(self):
+        name = read(self.gadget / "UDC")
+        return name, read(self.root / "sys/class/udc" / name / "state") if name else ""
+
+    def status(self):
+        enabled = self.tethering()
+        udc, state = self.udc()
+        ncm = self.gadget / "functions/ncm.usb0"
+        queue_len = read(self.net / "tx_queue_len")
+        rps = read(self.net / "queues/rx-0/rps_cpus").replace(",", "")
+        privileged = not self.live or os.geteuid() == 0
+        nat = (bool(self.run("nft", "list", "table", "inet", "munch_usb_nat")) if privileged
+               else read_json(self.snapshot).get("nat_table", False))
+        data = {
+            "iface": IFACE, "up": self.up(), "carrier": read(self.net / "carrier") == "1",
+            "ip": self.ip(), "mode": mode(enabled), "tethering": enabled, "uplink": self.uplink(),
+            "mac_dev": read(ncm / "dev_addr") or read(self.net / "address"),
+            "mac_host": read(ncm / "host_addr"),
+            "os_desc": read(self.gadget / "os_desc/use").lower() in ("1", "y", "true"),
+            "compatible_id": read(ncm / "os_desc/interface.ncm/compatible_id"),
+            "txqueuelen": int(queue_len) if queue_len.isdecimal() else 0,
+            "qdisc": self.qdisc(), "rps_cpus": (rps.lstrip("0") or "0") if rps else "",
+            "nat_table": nat, "udc": udc, "udc_state": state,
+        }
+        if privileged:
+            atomic_write(self.snapshot, json.dumps(data, indent=2))
+        return data
+
+    def diag(self):
+        paths = [*self.net.glob("queues/*/*ps_cpus"),
+                 *(p.parent / "smp_affinity" for p in (self.root / "proc/irq").glob("*/dwc3*")),
+                 *(self.root / "sys/class/usb_role").glob("*/role")]
+        return {
+            **self.status(), "operstate": read(self.net / "operstate"),
+            "online": read(self.root / "sys/devices/system/cpu/online"),
+            "sysfs": {str(p.relative_to(self.root)): read(p) for p in sorted(paths)},
+            "ip_forward": read(self.forward), "dnsmasq": read(self.runtime / "dnsmasq.conf"),
+            "link": self.run("ip", "-s", "-d", "link", "show", "dev", IFACE),
+            "routes": self.run("ip", "-4", "route", "show"),
+            "offloads": self.run("ethtool", "-k", IFACE),
+            "queues": self.run("tc", "-s", "qdisc", "show", "dev", IFACE),
+            "nat": self.run("nft", "list", "table", "inet", "munch_usb_nat"),
+            "dhcp": self.run("systemctl", "is-active", "munch-usb-dhcp.service"),
+        }
+
+
+def self_test():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        usb = USBNetwork(root)
+        atomic_write(root / "etc/machine-id", "test-machine")
+        dev, host = mac_addresses(root)
+        assert (dev, host) == mac_addresses(root) and dev != host
+        assert valid_mac(dev) and valid_mac(host) and dev.startswith("02:")
+        atomic_write(root / "etc/munch-usb/mac.env", f"DEV_ADDR={host}\nHOST_ADDR={dev}")
+        assert mac_addresses(root) == (host, dev)
+        atomic_write(usb.forward, "0")
+        for node in ("tx_queue_len", "queues/rx-0/rps_cpus", "queues/tx-0/xps_cpus"):
+            atomic_write(usb.net / node, "0")
+        atomic_write(usb.net / "carrier", "1")
+        atomic_write(usb.net / "flags", "0x1003")
+        nat = False
+        fq = False
+
+        def simulate(*cmd, stdin=None, check=False):
+            nonlocal nat, fq
+            if cmd == ("nft", "-f", "-"):
+                assert stdin == NFT_SCRIPT and check
+                nat = True
+            if cmd == ("nft", "delete", "table", "inet", "munch_usb_nat"):
+                nat = False
+            if cmd[:2] == ("nft", "list") and nat:
+                return f"table {TABLE}"
+            if cmd[:3] == ("tc", "qdisc", "replace"):
+                fq = cmd[-1] == "fq"
+            if cmd[:3] == ("tc", "qdisc", "show") and fq:
+                return "qdisc fq 8001: root"
+            if cmd[:2] == ("ip", "-o"):
+                return f"2: usb0 inet {CIDR} scope global usb0"
+            return ""
+
+        usb.run = simulate
+        usb.tune()
+        report = usb.status()
+        assert report["ip"] == CIDR and report["up"] and report["carrier"]
+        assert report["rps_cpus"] == "70" and report["txqueuelen"] == 2000
+        assert report["qdisc"] == "fq" and report["mode"] == "routerless"
+        assert usb.set_tethering(True)["nat_table"] and usb.tethering()
+        assert read(usb.forward) == "1" and usb.reload.exists()
+        assert not usb.set_tethering(False)["nat_table"] and not usb.tethering()
+        assert read_json(usb.snapshot) == usb.status()
+    print("munch-usb-ctl self-test: PASS")
+
+
+def main(argv=None, usb=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    commands = parser.add_subparsers(dest="command")
+    for name in ("status", "diag"):
+        commands.add_parser(name).add_argument("--json", action="store_true")
+    commands.add_parser("tune")
+    commands.add_parser("mac", help="print validated device and host MACs for ConfigFS")
+    commands.add_parser("tethering").add_argument("value", choices=("on", "off"))
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if not args.command:
+        parser.error("a command is required")
+    usb = usb or USBNetwork()
+    if not usb.live and usb.root == Path("/"):
+        parser.error("live operation requires Linux")
+    if args.command == "mac":
+        print(*mac_addresses(usb.root))
+    elif args.command == "tune":
+        usb.tune()
+    elif args.command == "tethering":
+        print(json.dumps(usb.set_tethering(args.value == "on")))
+    else:
+        data = usb.diag() if args.command == "diag" else usb.status()
+        print(json.dumps(data, indent=None if args.json else 2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError) as exc:
+        sys.exit(f"munch-usb-ctl: {exc}")

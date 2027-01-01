@@ -54,8 +54,7 @@ populate_base_tree() {
   sudo find "$root_dir/usr/local" -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
   sudo cp -f "$modem_bins"/* "$root_dir/usr/local/sbin/"
   sudo chmod 0755 \
-    "$root_dir/usr/local/bin/munch-dashboard.py" \
-    "$root_dir/usr/local/bin/munch-desktop-ctl" \
+    "$root_dir/usr/local/bin/"* \
     "$root_dir/etc/munch-desktop/labwc/autostart" \
     "$root_dir/usr/local/sbin/"*
 
@@ -167,6 +166,7 @@ systemctl enable \
   munch-charge-guard.service \
   munch-control-helper.service \
   munch-dashboard.service \
+  munch-health-doctor.timer \
   munch-tqftpserv-v3.service \
   munch-modem-poweroff.service
 

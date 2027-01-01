@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#000000" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -139,18 +140,17 @@
     /* K40S 2.76mm 居中前摄物理挖孔仿真层 */
     .k40s-punch-hole {
       position: absolute;
-      width: 16px;
-      height: 16px;
+      width: 30px;
+      height: 30px;
       border-radius: 50%;
-      background: radial-gradient(circle at 38% 38%, #1a2230 0%, #090b10 45%, #000000 75%);
-      box-shadow: 0 0 0 1.5px #040406, inset 0 0 3px rgba(56, 189, 248, 0.25);
+      background: #000000;
       z-index: 60;
       pointer-events: none;
       top: 50%;
       transform: translateY(-50%);
     }
-    .k40s-bezel[data-orientation="left"] .k40s-punch-hole { left: 20px; }
-    .k40s-bezel[data-orientation="right"] .k40s-punch-hole { right: 20px; }
+    .k40s-bezel[data-orientation="left"] .k40s-punch-hole { left: 12px; }
+    .k40s-bezel[data-orientation="right"] .k40s-punch-hole { right: 12px; }
 
     /* 30px 挖孔避让走廊参考线 */
     .safezone-guide {
@@ -234,11 +234,15 @@
       overflow: hidden;
       position: relative;
       user-select: none;
-      transition: filter 0.3s ease;
     }
 
-    .oled-dashboard.night-dim {
-      filter: brightness(0.56) contrast(0.95);
+    .oled-dashboard.night-dim::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: 4;
+      pointer-events: none;
+      background: rgba(0,0,0,.44);
     }
 
     /* ==================== Wallpaper Engine (2868848122) 实时粒子画布层 ==================== */
@@ -286,6 +290,12 @@
     }
 
     /* ==================== 像素微移主舞台 + 挖孔安全区 ==================== */
+    .shift-viewport {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      overflow: clip;
+    }
     .pixel-shift-stage {
       position: relative;
       z-index: 2;
@@ -295,7 +305,6 @@
       gap: 8px;
       padding-top: max(8px, env(safe-area-inset-top));
       padding-bottom: max(8px, env(safe-area-inset-bottom));
-      transition: transform 0.6s ease, padding 0.2s ease;
     }
 
     .oled-dashboard[data-hole="left"] .pixel-shift-stage {
@@ -578,6 +587,8 @@
     /* 月轨平滑扫描秒针环 */
     .orbital-dial {
       position: relative;
+      border-radius: 50%;
+      background: radial-gradient(circle at 50% 45%, rgba(28, 38, 54, 0.78), rgba(14, 19, 28, 0.88));
       width: 80px;
       height: 80px;
       flex-shrink: 0;
@@ -1292,7 +1303,11 @@
       z-index: 3;
     }
     .oled-dashboard[data-hole="right"]::after { left: auto; right: 0; }
-    .oled-dashboard.night-dim { filter: brightness(.56); }
+    .we-canvas-layer, #weLiveCanvas, .orbital-dial, .album, .live-spectrum {
+      contain: layout paint;
+      backface-visibility: hidden;
+      transform: translateZ(0);
+    }
     .we-canvas-layer, .we-scrim {
       position: absolute;
       inset: 0;
@@ -1309,7 +1324,8 @@
       gap: 8px;
       padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
                max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
-      transition: transform .6s ease;
+      /* 禁止插值到半像素，避免微移期间整屏文字反复重采样。 */
+      transform: translate3d(0, 0, 0);
     }
     .oled-dashboard[data-hole="left"] .pixel-shift-stage { padding-left: calc(var(--safe) + 4px); }
     .oled-dashboard[data-hole="right"] .pixel-shift-stage { padding-right: calc(var(--safe) + 4px); }
@@ -1413,13 +1429,12 @@
     #dkSumMem { color: var(--blue); }
 
     .k40s-bezel { background: var(--mv-bg-deep); box-shadow: 0 0 0 1px var(--mv-border), 0 2px 8px rgba(0,0,0,.30); }
-    .k40s-punch-hole { background: #000000; box-shadow: none; border: 1px solid rgba(255,255,255,.08); }
     .safezone-guide { background: rgba(10,132,255,.06); background-image: none; border: 0; }
     .workspace { background-color: rgba(28,28,30,.48); }
     .tab-page.active { overflow: hidden; }
     .clock-stage, .overview-stage, .sub-header, .table-card, .net-detail-grid { min-width: 0; }
     .clock-stage { background-color: rgba(28,28,30,.20); border-radius: 12px; }
-    .clock-main-col, .clock-bottom-dock, .orbital-dial { -webkit-backdrop-filter: var(--material); backdrop-filter: var(--material); }
+    .clock-main-col, .clock-bottom-dock { -webkit-backdrop-filter: var(--material); backdrop-filter: var(--material); }
     .clock-main-col { background-color: rgba(28,28,30,.32); border: 1px solid var(--mv-border); border-radius: 12px; padding: 10px 14px; }
     .clock-digit, .clock-colon { color: var(--mv-text); text-shadow: none; }
     .clock-bottom-dock { background-color: rgba(28,28,30,.78); max-width: 100%; gap: 5px; }
@@ -1488,6 +1503,17 @@
     .dk-row:hover { background-color: rgba(255,255,255,.06); }
     .net-detail-card { min-width: 0; }
     .nd-head { border-bottom-color: var(--mv-border); }
+    .usb-mode {
+      margin: 7px 0 2px;
+      padding: 4px 8px;
+      border-radius: 8px;
+      background: rgba(10,132,255,.14);
+      color: var(--blue);
+      text-align: center;
+      font-size: 12px;
+      font-weight: 550;
+    }
+    .usb-mode.sharing { background: rgba(48,209,88,.12); color: var(--mint); }
     .kv-row { border-bottom-color: rgba(255,255,255,.06); gap: 7px; }
     .kv-k { flex: 0 0 58px; }
     .kv-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--mv-text-secondary); }
@@ -1626,11 +1652,12 @@
     }
     #page-hub.active {
       display: grid;
-      grid-template-columns: minmax(0,.84fr) minmax(0,1fr) minmax(0,1.06fr);
+      grid-template-columns: minmax(0,.86fr) minmax(0,1.25fr) minmax(0,1fr);
       grid-template-rows: minmax(0,1fr);
     }
     .hub-card { min-width: 0; min-height: 0; padding: 12px; display: flex; flex-direction: column; }
-    .profile-card, #eventList, #profileTags {
+    .profile-card, #profileTags, #gtasksList, #gtasksSettings {
+      min-height: 0;
       overflow-x: hidden;
       overflow-y: auto;
       overscroll-behavior: contain;
@@ -1667,7 +1694,7 @@
     @keyframes online-ring { to { box-shadow: 0 0 0 2px #162432, 0 0 0 5px rgba(48,209,88,.19); } }
     #profileName { font-size: 22px; letter-spacing: -.4px; }
     #hubSync { color: var(--mint); font-size: 11px; }
-    #profileBadge, #profileTags span, #trackSource, .countdown {
+    #profileBadge, #profileTags span, #trackSource {
       background: var(--mv-border);
       color: var(--mv-text-secondary);
       padding: 3px 7px;
@@ -1713,44 +1740,126 @@
       -webkit-user-select: text;
     }
     .hub-form input:focus-visible { outline: 1px solid var(--blue); }
-    .calendar-card { position: relative; padding: 6px 11px 9px; }
-    .calendar-card header { gap: 2px; flex: 0 0 34px; }
+    .calendar-card {
+      display: grid;
+      grid-template-rows: 28px 16px 120px 34px minmax(0,1fr) 32px;
+      padding: 4px 8px 7px;
+      overflow: hidden;
+    }
+    .calendar-card header { gap: 2px; }
     #monthTitle { margin-right: auto; font-size: 14px; }
-    .calendar-card header button, .event-delete { width: 32px; height: 32px; color: var(--blue); font-size: 21px; }
+    .calendar-card header button { width: 28px; height: 28px; color: var(--blue); font-size: 20px; }
     #monthToday { font-size: 12px; width: 38px; }
+    #gtasksFilter { width: auto; height: 23px; font-size: 11px; padding: 0 6px; background: rgba(10,132,255,.18); border-radius: 12px; }
     .weekdays, #monthGrid { display: grid; grid-template-columns: repeat(7,1fr); text-align: center; }
-    .weekdays { line-height: 19px; color: var(--mv-text-secondary); font-size: 11px; }
-    #monthGrid { flex: 0 0 139px; grid-auto-rows: 1fr; }
+    .weekdays { line-height: 16px; color: var(--mv-text-secondary); font-size: 11px; }
+    #monthGrid { grid-auto-rows: minmax(0,1fr); }
     #monthGrid button { position: relative; font-size: 12px; }
-    #monthGrid span { display: inline-block; line-height: 21px; width: 21px; border-radius: 50%; }
+    #monthGrid span { display: inline-block; line-height: 18px; width: 18px; border-radius: 50%; }
     #monthGrid [aria-current] span { background: #a1d4ff; color: #081a2f; font-weight: 700; }
     #monthGrid [aria-pressed="true"] { background: rgba(63,148,255,.24); box-shadow: inset 0 0 0 1px var(--blue); }
-    #monthGrid .has-event::after {
+    #monthGrid .has-task::after {
       content: "";
       position: absolute;
       width: 4px;
       height: 4px;
-      left: calc(50% - 2px);
-      bottom: 0;
+      left: calc(50% + 10px);
+      top: calc(50% - 2px);
       border-radius: 50%;
       background: var(--mint);
       box-shadow: 0 0 3px rgba(30,190,182,.45);
     }
-    .agenda-head { border-top: 1px solid var(--mv-border); margin-top: 6px; }
-    .agenda-head h3 { font-size: 12px; }
-    #eventCount { margin: 0 auto 0 5px; color: var(--mv-text-secondary); }
-    #eventList { flex: 1; min-height: 0; }
-    .event-row { min-height: 38px; gap: 5px; }
-    .event-row + .event-row { border-top: 1px solid rgba(255,255,255,.06); }
-    .event-row div { flex: 1; }
-    .event-row small { display: block; font-size: 10px; color: var(--mv-text-secondary); }
-    .event-delete { color: var(--mv-text-secondary); font-size: 17px; }
-    .event-delete:hover { color: #ff958e; }
-    .countdown { color: var(--mint); }
-    .countdown.soon { color: #ffc36c; background: rgba(255,159,10,.13); }
-    .countdown.past, .agenda-empty { color: var(--mv-text-secondary); }
-    .agenda-empty { text-align: center; margin-top: 12px; }
-    #eventEditor { position: absolute; inset: 0; padding: 20px 15px; background: #16202c; border-radius: inherit; justify-content: center; gap: 17px; }
+    #monthGrid .all-done::after { background: var(--mv-text-muted); box-shadow: none; }
+    .gtasks-tools, #gtasksQuickForm {
+      display: grid;
+      grid-template-columns: minmax(0,auto) minmax(55px,1fr) repeat(3,28px);
+      gap: 2px;
+      align-items: center;
+      border-top: 1px solid var(--mv-edge);
+    }
+    #gtasksBadge { font-size: 10.5px; color: var(--mv-text-secondary); padding-right: 2px; }
+    #gtasksBadge::before {
+      content: "";
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      margin: 0 4px 1px 1px;
+      background: var(--blue);
+      border-radius: 50%;
+    }
+    #gtasksBadge[data-state="connected"]::before { background: var(--green); }
+    #gtasksBadge[data-state="pending"]::before { background: var(--amber); }
+    .gtasks-tools button, #gtasksQuickForm button { color: var(--blue); height: 28px; font-size: 18px; }
+    #gtasksClearBtn { font-size: 11px; }
+    .calendar-card :disabled, #gtasksSettings :disabled { opacity: .45; cursor: default; }
+    #gtasksListSelect, #gtasksQuickForm input, #gtasksSettings input {
+      width: 100%;
+      min-width: 0;
+      height: 28px;
+      font: inherit;
+      background: var(--mv-border);
+      border: 1px solid var(--mv-edge);
+      border-radius: 7px;
+      padding: 0 5px;
+      color: var(--mv-text);
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    #gtasksListSelect { height: 24px; font-size: 11px; padding: 0 2px; }
+    #gtasksListSelect option { background: var(--mv-bg-mid); }
+    #gtasksList { min-height: 0; overflow-y: auto; scroll-behavior: auto; }
+    .task-row { gap: 3px; min-height: 36px; }
+    .task-row + .task-row { border-top: 1px solid var(--mv-border); }
+    .task-row button { flex: 0 0 32px; height: 34px; display: grid; place-items: center; }
+    .task-check::after {
+      content: "";
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 1.5px solid var(--blue);
+      line-height: 15px;
+    }
+    .task-check[aria-pressed="true"]::after { content: "✓"; background: var(--blue); color: var(--mv-bg-deep); }
+    .task-title { flex: 1; color: var(--mv-text); }
+    .task-check[aria-pressed="true"] + .task-title { text-decoration: line-through; color: var(--mv-text-muted); }
+    .task-due { background: var(--mv-border); padding: 2px 5px; font-size: 11px; border-radius: 7px; color: var(--mv-text-secondary); }
+    .task-due.overdue { color: #ffaaa0; background: rgba(255,69,58,.16); }
+    .task-delete { font-size: 18px; color: var(--mv-text-secondary); }
+    .task-delete:hover, #gtasksSettings #gtasksDisconnect { color: #ffaaa0; }
+    .tasks-empty { text-align: center; padding: 12px 0; color: var(--mv-text-secondary); }
+    #gtasksQuickForm { grid-template-columns: minmax(0,1fr) 113px 30px; gap: 4px; padding-top: 3px; }
+    #gtasksQuickForm input[type="date"] { font-size: 11px; padding: 0 2px; }
+    #gtasksQuickForm button, #gtasksSettings #gtasksConnect { background: var(--mv-accent); color: white; }
+
+    #gtasksModalLayer { justify-content: center; }
+    .gtasks-dialog {
+      width: min(680px,100%);
+      min-height: 0;
+      min-width: 0;
+      display: grid;
+      grid-template-rows: 42px minmax(0,1fr);
+      background: rgba(14,20,30,.88);
+      -webkit-backdrop-filter: var(--material);
+      backdrop-filter: var(--material);
+      box-shadow: var(--elevation);
+      border: 1px solid var(--mv-edge);
+      border-radius: 18px;
+      padding: 0 14px 10px;
+      font-size: 12px;
+    }
+    .gtasks-dialog h2 { flex-shrink: 0; font-size: 15px; }
+    #gtasksMessage { flex: 1; font-size: 11px; text-align: right; color: var(--mint); }
+    #gtasksSettings { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px 12px; align-content: start; }
+    #gtasksSettings label { color: var(--mv-text-secondary); }
+    #gtasksSettings input { display: block; margin-top: 3px; }
+    #gtasksSettings .hub-row, #gtasksConnection { grid-column: 1 / -1; }
+    #gtasksSettings .hub-row input { flex: 1; margin: 0; }
+    #gtasksSettings button { padding: 0 10px; min-height: 30px; border-radius: 8px; background-color: var(--mv-border); color: var(--blue); }
+    #gtasksSettings button:hover { background-color: var(--mv-edge); }
+    #gtasksConnect { margin-left: auto; }
+    #gtasksConnection { color: var(--mv-text-secondary); overflow-wrap: anywhere; }
+    .gtasks-bridge { border-top: 1px solid var(--mv-edge); padding-top: 8px; }
+    #gtasksBridge { font: 11px var(--mono); }
     .music-card { padding: 11px 14px; }
     .now-playing { margin: 13px 0; gap: 11px; }
     .album {
@@ -1826,13 +1935,13 @@
     }
     [data-active-tab="clock"] :is(.topbar-left, .topbar-right > :not(#controlToggle)), .zen-clock .topbar { display: none; }
     [data-active-tab="clock"] .topbar-right { background: none; }
-    #controlLayer { padding-top: 56px; align-items: flex-start; }
+    #controlLayer { align-items: center; }
     #control-center-popover {
       width: 370px;
       padding: 0 12px 12px;
       background: rgba(14,20,30,.87);
       display: grid;
-      gap: 9px;
+      gap: 7px;
       max-height: 100%;
       overflow: auto;
       overscroll-behavior: contain;
@@ -1851,9 +1960,19 @@
     .control-tiles button:hover { background: var(--mv-edge); }
     .control-tiles [aria-pressed="true"] { color: #aad8ff; background: rgba(10,132,255,.25); }
     .control-tiles :disabled { cursor: default; opacity: .4; }
+    .usb-control { justify-content: space-between; text-align: left; }
+    .usb-control small { display: block; margin-top: 3px; color: var(--mv-text-secondary); }
+    .usb-control::after {
+      content: "关闭";
+      padding: 4px 9px;
+      color: var(--mv-text-secondary);
+      background: var(--mv-border);
+      border-radius: 14px;
+    }
+    .usb-control[aria-pressed="true"]::after { content: "开启"; background: var(--mv-accent); color: var(--mv-text); }
     #sleepNow svg { color: #ffa398; }
     @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-      #control-center-popover, .hub-card { background: #101923; }
+      #control-center-popover, .hub-card, .gtasks-dialog { background: #101923; }
     }
     @media (prefers-reduced-motion: reduce) {
       #lyrics p { transition: none; }
@@ -1898,7 +2017,7 @@
             <div class="we-scrim"></div>
           </div>
 
-          <div class="pixel-shift-stage" id="pixelShiftStage">
+          <div class="shift-viewport"><div class="pixel-shift-stage" id="pixelShiftStage">
             <!-- 左侧窄图标导航栏（新增首栏：动态时钟） -->
             <nav class="nav-rail" aria-label="主导航">
               <div class="nav-top">
@@ -1988,7 +2107,7 @@
                                 stroke-linecap="round" transform="rotate(-90 40 40)"
                                 stroke-dasharray="207.35" stroke-dashoffset="100" />
                         <!-- 环绕月光彗星点 -->
-                        <circle id="lunarOrbitDot" cx="40" cy="7" r="3.2" fill="#e0f2fe" style="filter: drop-shadow(0 0 5px #38bdf8);" />
+                        <circle id="lunarOrbitDot" cx="40" cy="7" r="3.2" fill="#e0f2fe" />
                       </svg>
                       <div class="dial-sec-center mono">
                         <span class="dial-sec-num" id="clockSecText">31</span>
@@ -2267,23 +2386,25 @@
                 <article class="hub-card calendar-card">
                   <header class="hub-row">
                     <h2 id="monthTitle"></h2>
+                    <button id="gtasksFilter" hidden></button>
                     <button id="monthPrev" aria-label="上个月">‹</button>
                     <button id="monthToday">今天</button>
                     <button id="monthNext" aria-label="下个月">›</button>
                   </header>
                   <div class="weekdays"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
                   <div id="monthGrid"></div>
-                  <header class="hub-row agenda-head">
-                    <h3 id="agendaTitle">近期日程</h3>
-                    <span class="mono" id="eventCount"></span>
-                    <button id="addEvent" aria-label="新增日程">+</button>
-                  </header>
-                  <div id="eventList" tabindex="0" aria-labelledby="agendaTitle"></div>
-                  <form id="eventEditor" class="hub-form" hidden>
-                    <h2>新增日程</h2>
-                    <label>标题<input name="title" required maxlength="48" autocomplete="off" placeholder="考试、作业或待办"></label>
-                    <label>日期<input name="date" type="date" required min="0001-01-01" max="9999-12-31"></label>
-                    <div class="hub-row"><button type="button">取消</button><button type="submit">添加</button></div>
+                  <div class="gtasks-tools">
+                    <span id="gtasksBadge" class="truncate" role="status">正在载入…</span>
+                    <select id="gtasksListSelect" aria-label="任务列表"></select>
+                    <button id="gtasksSyncBtn" aria-label="同步任务" title="同步任务">↻</button>
+                    <button id="gtasksClearBtn" aria-label="清理当前列表的所有已完成任务" title="清理当前列表的所有已完成任务">清理</button>
+                    <button id="gtasksSettingsBtn" aria-label="Google Tasks 连接设置" aria-haspopup="dialog" aria-controls="gtasksModalLayer" aria-expanded="false">⚙</button>
+                  </div>
+                  <div id="gtasksList" tabindex="0" aria-label="Google Tasks 待办"></div>
+                  <form id="gtasksQuickForm" autocomplete="off">
+                    <input name="title" required maxlength="256" placeholder="+ 新建任务..." aria-label="新建任务">
+                    <input name="due" type="date" min="0001-01-01" max="9999-12-31" aria-label="截止日期">
+                    <button type="submit" aria-label="添加任务">+</button>
                   </form>
                 </article>
 
@@ -2309,6 +2430,40 @@
                   <div id="lyrics" aria-label="实时歌词"></div>
                 </article>
               </section>
+            </div>
+
+            <div class="inbox-layer" id="gtasksModalLayer">
+              <aside class="gtasks-dialog" role="dialog" aria-modal="true" aria-labelledby="gtasksHeading">
+                <header class="hub-row">
+                  <h2 id="gtasksHeading">⚙ Google Tasks 连接设置</h2>
+                  <span id="gtasksMessage" class="truncate" role="status"></span>
+                  <button class="inbox-close" id="gtasksClose" aria-label="关闭连接设置">×</button>
+                </header>
+                <form id="gtasksSettings" autocomplete="off">
+                  <p id="gtasksConnection"></p>
+                  <label>Client ID<input name="client_id" spellcheck="false"></label>
+                  <label>Client Secret<input name="client_secret" type="password"></label>
+                  <label>HTTP Proxy（可选）<input name="proxy_url" placeholder="http://172.16.42.2:7890" spellcheck="false"></label>
+                  <label>回调地址（可选）<input name="redirect_uri" placeholder="留空使用默认回调地址" spellcheck="false"></label>
+                  <div class="hub-row">
+                    <button type="button" id="gtasksBuildUrl">生成授权链接</button>
+                    <input id="gtasksAuthUrl" readonly aria-label="授权链接" placeholder="复制到浏览器完成授权">
+                    <button type="button" data-copy="gtasksAuthUrl" disabled>复制链接</button>
+                  </div>
+                  <label>Auth Code / 回调链接<input name="code" type="password" placeholder="粘贴授权码或完整回调链接"></label>
+                  <label>Refresh Token（与授权码二选一）<input name="refresh_token" type="password"></label>
+                  <div class="hub-row">
+                    <input name="account_hint" aria-label="账号备注" placeholder="账号备注（可选）">
+                    <button type="button" id="gtasksDisconnect">断开 Google 连接</button>
+                    <button type="submit" id="gtasksConnect">连接并同步</button>
+                  </div>
+                  <div class="hub-row gtasks-bridge">
+                    <span>宿主机免配桥接</span>
+                    <input id="gtasksBridge" aria-label="宿主机桥接命令" readonly value="python kernel/scripts/sync_google_tasks.py --k40s-url http://172.16.42.1:8090">
+                    <button type="button" data-copy="gtasksBridge">复制命令</button>
+                  </div>
+                </form>
+              </aside>
             </div>
 
             <div class="inbox-layer" id="controlLayer">
@@ -2342,6 +2497,9 @@
                   <button data-switch="always_on"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>常亮锁</button>
                   <button id="sleepNow"><svg viewBox="0 0 24 24"><path d="M12 2v10M6 5.5a9 9 0 1 0 12 0"/></svg>立即息屏</button>
                 </div>
+                <button class="control-block hub-row usb-control" data-switch="usb_tethering" aria-pressed="false">
+                  <span><strong>USB 5G 共享网卡</strong><small>关闭 = 免抢电脑 Wi-Fi 网关 / 开启 = 给电脑提供 5G 网络</small></span>
+                </button>
               </aside>
             </div>
 
@@ -2367,7 +2525,7 @@
                 </div>
               </aside>
             </div>
-          </div>
+          </div></div>
         </div>
       </div>
     </div>
@@ -2393,6 +2551,7 @@
       screenUrl: '/api/screen',
       controlUrl: '/api/control',
       hubUrl: '/api/hub',
+      gtasksUrl: '/api/gtasks',
       refreshMs: 1500,
       sleepRefreshMs: 5000,
       // 壁纸纹理入口：默认为空字符串 ''（启用内置零图片内存占用的「程序化月夜星轨 OLED 默认主题」，公开分发无版权依赖）；
@@ -2418,7 +2577,7 @@
     let holeSide = 'left';
     const defaultControl = {
       perf_mode: 'balanced', charge_mode: 'desk60', brightness_pct: 65,
-      torch: false, torch_supported: true, always_on: false, flipped: false
+      torch: false, torch_supported: true, always_on: false, flipped: false, usb_tethering: false
     };
     let screenSleepInSec = null;
     let latestContainers = null;
@@ -2532,8 +2691,10 @@
     function normalizeStatsPayload(raw) {
       const screen = raw.screen || {};
       const hasChargeMode = Boolean(raw.control?.charge_mode);
+      const usbNet = raw.usb_net || {};
       const control = {
         ...defaultControl,
+        usb_tethering: usbNet.tethering ?? usbNet.usb_tethering ?? false,
         brightness_pct: screen.brightness_pct ?? screen.brightnessPct ?? 65,
         always_on: screen.always_on ?? screen.alwaysOn ?? false,
         flipped: screen.flipped ?? false,
@@ -2617,6 +2778,7 @@
         sms,
         custom,
         control,
+        usb_net: usbNet,
         hasChargeMode,
         power: normalizeBattery(bat),
         network: {
@@ -2659,6 +2821,73 @@
       }
     }
 
+    // 文件预览独享本地清单。仅保存任务、列表及选择，不保存连接表单或模拟授权信息。
+    const mockTasksKey = 'munch_gtasks_mock';
+    let mockGTasks;
+    function loadMockGTasks() {
+      let cached;
+      try { cached = JSON.parse(localStorage.getItem(mockTasksKey)); } catch (_) {}
+      const lists = cached?.lists?.length ? cached.lists : [
+        { id: 'daily', title: '我的待办' }, { id: 'lab', title: '实验室' }
+      ];
+      const examples = [
+        { id: 'report', title: '整理内核实验报告', due: today },
+        { id: 'review', title: '复习高等数学', due: dayFromNow(2) },
+        { id: 'backup', title: '备份实验记录', due: '', list_id: 'lab' }
+      ];
+      const tasks = Array.isArray(cached?.tasks) ? cached.tasks : examples.map(task => ({
+        list_id: 'daily', notes: '', completed: false, updated_ts: Math.floor(Date.now() / 1000), ...task
+      }));
+      return {
+        ok: true, lists, tasks,
+        status: {
+          configured: false, connected: false, mode: 'mock', account_hint: '', client_id_hint: '', proxy_url: '',
+          active_list_id: cached?.active_list_id || lists[0].id, last_sync_ts: 0, sync_error: '', pending_ops: 0
+        }
+      };
+    }
+
+    function requestMockGTasks(body = {}) {
+      if (!mockGTasks) mockGTasks = loadMockGTasks();
+      const { status, lists, tasks } = mockGTasks;
+      const { action, id, title, due, completed, list_id } = body;
+      const match = task => task.id === id && task.list_id === list_id;
+      const now = Math.floor(Date.now() / 1000);
+      switch (action) {
+        case 'add_task':
+          tasks.unshift({ id: 'local-' + Date.now(), list_id, title, due, completed: false, notes: '', updated_ts: now });
+          break;
+        case 'toggle_task':
+          Object.assign(tasks.find(match), { completed, updated_ts: now });
+          break;
+        case 'delete_task':
+          mockGTasks.tasks = tasks.filter(task => !match(task));
+          break;
+        case 'clear_completed':
+          mockGTasks.tasks = tasks.filter(task => task.list_id !== list_id || !task.completed);
+          break;
+        case 'select_list':
+          status.active_list_id = list_id;
+          break;
+        case 'build_auth_url':
+          return { ok: true, auth_url: '#code=mock-preview' };
+        case 'configure_oauth':
+        case 'disconnect':
+          status.configured = status.connected = action === 'configure_oauth';
+          status.last_sync_ts = status.connected ? now : 0;
+          break;
+        case 'sync':
+          status.last_sync_ts = now;
+          break;
+      }
+      try {
+        if (action || !localStorage.getItem(mockTasksKey)) {
+          localStorage.setItem(mockTasksKey, JSON.stringify({ lists, tasks: mockGTasks.tasks, active_list_id: status.active_list_id }));
+        }
+      } catch (_) { status.sync_error = '本页暂存'; }
+      return JSON.parse(JSON.stringify(mockGTasks));
+    }
+
     const DashboardDataAdapter = {
       _timer: null,
       _onUpdate: null,
@@ -2671,6 +2900,11 @@
         if (this.mock) return Object.assign(this.mockHub, body);
         const response = await dashboardRequest(ADAPTER_CONFIG.hubUrl, body);
         return response.hub || response;
+      },
+
+      async requestGTasks(body) {
+        if (this.mock) return requestMockGTasks(body);
+        return dashboardRequest(ADAPTER_CONFIG.gtasksUrl, body);
       },
 
       async writeControl(body) {
@@ -2698,18 +2932,23 @@
         try {
           const token = smsToken;
           const revision = controlRevision;
+          const pollStarted = performance.now();
           const raw = await dashboardRequest(ADAPTER_CONFIG.statsUrl);
           if (token !== smsToken) return;
           this._probed = true;
           liveApiActive = true;
           setConnectionAlive(true);
           const mapped = normalizeStatsPayload(raw);
-          if (revision !== controlRevision || controlQueue.length) mapped.control = null;
+          // 按发起时间判断，保护期内发出的慢请求在窗口结束后也不能覆盖本地操作。
+          if (revision !== controlRevision || controlQueue.length || adjustingBrightness || pollStarted < controlProtectedUntil) {
+            mapped.control = null;
+          }
           if (mapped.screen) {
             panelAwake = mapped.screen.awake;
             if (!panelAwake && localKiosk) {
               closeInbox();
               closeControl();
+              closeGTasksSettings();
               this.schedulePoll(ADAPTER_CONFIG.sleepRefreshMs);
               return;
             }
@@ -2732,6 +2971,7 @@
         this.mock = true;
         this.mockControl.flipped = holeSide === 'right';
         initHub();
+        resetGTasks();
         setConnectionAlive(true);
         if (this._timer) clearInterval(this._timer);
         this._timer = setInterval(() => {
@@ -2766,6 +3006,7 @@
       ctx: null,
       img: new Image(),
       loaded: false,
+      staticFrame: false,
       hasCustomImage: false,
       particlesEnabled: ADAPTER_CONFIG.wallpaperEngine.enableParticles,
       lastFrameTs: 0,
@@ -2967,10 +3208,11 @@
 
       loop(ts) {
         requestAnimationFrame((t) => this.loop(t));
-        if (document.hidden) return;
+        if (document.hidden || (!panelAwake && localKiosk)) return;
 
-        // 动态平滑月轨秒针环（60fps 顺滑扫描）
-        updateSmoothOrbitalClock();
+        // 监控和伴侣页只保留背景静帧，避免卡片背后的整屏模糊持续失效。
+        if (currentTab === 'clock') updateSmoothOrbitalClock();
+        else if (this.staticFrame) return;
 
         const interval = 1000 / ADAPTER_CONFIG.wallpaperEngine.targetFps;
         const dtMs = ts - this.lastFrameTs;
@@ -2979,6 +3221,7 @@
         this.lastFrameTs = ts;
 
         if (!this.loaded) return;
+        this.staticFrame = currentTab !== 'clock';
         const cw = this.canvas.width;
         const ch = this.canvas.height;
         const s = cw / 873;
@@ -3525,6 +3768,7 @@
       renderSms([]);
       DashboardDataAdapter.schedulePoll(0);
       pollHub();
+      resetGTasks();
     };
 
     function setInboxOpen(open) {
@@ -3567,6 +3811,8 @@
     let control = { ...defaultControl };
     let confirmedControl = { ...defaultControl };
     let controlRevision = 0;
+    let controlProtectedUntil = 0;
+    let usbNet = {};
     const controlQueue = [];
     let adjustingBrightness = false;
     let lastPower;
@@ -3635,6 +3881,7 @@
         else if (wakeLockSentinel) { wakeLockSentinel.release().catch(() => {}); wakeLockSentinel = null; }
       }
       byId('btnWakeLock').classList.toggle('on', wakeLockWanted);
+      renderUsbMode();
       renderPowerMode();
     }
 
@@ -3650,7 +3897,16 @@
           if (item.token !== smsToken) continue;
           notice.textContent = '正在应用…';
           const result = await DashboardDataAdapter.writeControl(item.body);
-          Object.assign(confirmedControl, item.body, result);
+          if (item.token !== smsToken) continue;
+          // 只确认本次写入的字段，避免第二次写入的整份快照撤销前一次操作。
+          for (const [key, value] of Object.entries(item.body)) {
+            if (key in defaultControl) confirmedControl[key] = result?.[key] ?? value;
+          }
+          if ('usb_tethering' in item.body) {
+            // 丢弃操作前的网卡模式，直到下一份有效遥测抵达。
+            usbNet = { ...usbNet, tethering: confirmedControl.usb_tethering };
+          }
+          controlProtectedUntil = performance.now() + 2500;
           notice.textContent = DashboardDataAdapter.mock ? '本地仿真' : '';
         } catch (error) {
           notice.textContent = [401,403].includes(error.status) ? '请在短信 / 扩展中输入令牌' :
@@ -3685,6 +3941,7 @@
 
     function renderOverview(d, preview = false) {
       if (!preview || !liveApiActive) updateInbox(d.sms, d.custom);
+      if (currentTab === 'overview') byId('dockClock').textContent = new Date().toTimeString().slice(0, 5);
       const n = d.network;
       const hasWatts = d.power.watts !== null && d.power.watts !== undefined && !Number.isNaN(d.power.watts);
       const sign = hasWatts && d.power.watts >= 0 ? '+' : '';
@@ -3721,7 +3978,10 @@
 
       lastPower = d.power;
       hasChargeControl = d.hasChargeMode;
-      if (!preview && d.control) confirmedControl = d.control;
+      if (!preview && d.control) {
+        confirmedControl = d.control;
+        usbNet = d.usb_net || {};
+      }
       renderControl();
       if (d.screen) {
         screenSleepInSec = d.screen.sleepInSec;
@@ -3945,6 +4205,15 @@
       tbody.replaceChildren(frag);
     }
 
+    function renderUsbMode() {
+      const badge = byId('usbMode');
+      if (!badge) return;
+      const local = controlQueue.some(item => 'usb_tethering' in item.body);
+      const sharing = local ? control.usb_tethering : (usbNet.tethering ?? usbNet.usb_tethering ?? control.usb_tethering);
+      badge.textContent = sharing ? 'USB 5G 共享 NAT' : 'WINNCM · 免抢网关';
+      badge.classList.toggle('sharing', Boolean(sharing));
+    }
+
     async function refreshNetworkView() {
       if (!cachedNetDetails) cachedNetDetails = await DashboardDataAdapter.fetchNetworkDetails();
       const items = cachedNetDetails[netGroup] || [];
@@ -3981,6 +4250,13 @@
           ['累计流量', n.totalTraffic, '', false]
         ];
 
+        if (n.iface === 'usb0') {
+          const badge = makeNode('div', 'usb-mode');
+          badge.id = 'usbMode';
+          list.append(badge);
+          const rps = usbNet.rps === false ? 'RPS 关闭' : 'RPS CPU' + (usbNet.rps_cpus || '4-6');
+          rows.push(['高速队列', rps + ' · ' + (usbNet.qdisc || 'fq'), '', false]);
+        }
         rows.forEach(([k, v, color, isIp]) => {
           const row = document.createElement('div');
           row.className = 'kv-row';
@@ -4006,9 +4282,10 @@
         frag.appendChild(card);
       });
       grid.replaceChildren(frag);
+      renderUsbMode();
     }
 
-    /* 伴侣：日期按本地日历生成，倒计时按日序相减以避开夏令时。 */
+    /* 伴侣的截止日期按本地日历生成，不进行 UTC 时区换算。 */
     function dateKey(date) {
       return [String(date.getFullYear()).padStart(4, '0'), String(date.getMonth() + 1).padStart(2, '0'),
         String(date.getDate()).padStart(2, '0')].join('-');
@@ -4031,7 +4308,6 @@
     let month = today.slice(0, 7);
     let selectedDate = '';
     const profileEditor = byId('profileEditor');
-    const eventEditor = byId('eventEditor');
 
     function renderProfile() {
       const profile = hub.profile;
@@ -4063,58 +4339,108 @@
       toggleProfileEditor(false);
     };
 
-    function renderAgenda() {
-      const entries = hub.events.filter(item => !selectedDate || item.date === selectedDate);
-      entries.sort((a, b) => {
-        const pastA = a.date < today, pastB = b.date < today;
-        if (pastA !== pastB) return pastA ? 1 : -1;
-        return pastA ? b.date.localeCompare(a.date) : a.date.localeCompare(b.date);
-      });
-      byId('agendaTitle').textContent = selectedDate ? selectedDate.slice(5).replace('-', ' 月 ') + ' 日' : '近期日程';
-      byId('eventCount').textContent = entries.length;
-      const rows = entries.map(item => {
-        const days = Math.round((Date.parse(item.date) - Date.parse(today)) / 86400000);
-        const label = days < 0 ? '已过' : days === 0 ? '今天' : days === 1 ? '明天' : 'D-' + days;
-        const row = makeNode('div', 'hub-row event-row');
-        const title = makeNode('div', 'truncate', item.title);
-        title.title = item.title;
-        title.append(makeNode('small', 'truncate', [item.date, item.tag].filter(Boolean).join(' · ')));
-        const remove = makeNode('button', 'event-delete', '×');
-        remove.setAttribute('aria-label', '删除 ' + item.title);
-        remove.onclick = () => saveHub('events', hub.events.filter(entry => entry !== item));
-        row.append(title, makeNode('span', 'countdown' + (days < 0 ? ' past' : days <= 3 ? ' soon' : ''), label), remove);
+    const gtasksList = byId('gtasksList');
+    const gtasksSelect = byId('gtasksListSelect');
+    const quickForm = byId('gtasksQuickForm');
+    const gtasksLayer = byId('gtasksModalLayer');
+    const settings = byId('gtasksSettings');
+    const settingsMessage = byId('gtasksMessage');
+    let gtasks = { status: {}, lists: [], tasks: [] };
+    let gtasksRevision = 0;
+    let gtasksWriting = false;
+
+    function activeListId() {
+      return gtasks.status.active_list_id || gtasks.lists[0]?.id || '';
+    }
+
+    function currentTasks() {
+      const list = activeListId();
+      return gtasks.tasks.filter(task => !list || task.list_id === list);
+    }
+
+    function renderGTasksStatus(error = '') {
+      const badge = byId('gtasksBadge');
+      const status = gtasks.status;
+      const pending = Number(status.pending_ops) || 0;
+      const mock = DashboardDataAdapter.mock;
+      const online = status.connected;
+      const warning = error || (pending ? '待同步 ' + pending : status.sync_error ? (mock ? status.sync_error : '同步异常') : '');
+      badge.dataset.state = warning ? 'pending' : online ? 'connected' : 'offline';
+      badge.textContent = warning || (online ? (mock ? '模拟连接' : 'Google Tasks · 已连接') : '离线待办 · 可连 Google');
+      badge.title = error || status.sync_error || status.account_hint || badge.textContent;
+      const lastSync = status.last_sync_ts ? '上次同步 ' + new Date(status.last_sync_ts * 1000).toLocaleString() : '';
+      byId('gtasksConnection').textContent = mock ? '本地预览仅模拟授权，请勿输入真实凭据。' :
+        [status.account_hint || (online ? '已连接' : status.configured ? '已配置' : '尚未连接 Google'),
+          lastSync, error || status.sync_error].filter(Boolean).join(' · ');
+    }
+
+    function renderTaskRows() {
+      const tasks = currentTasks();
+      const filter = byId('gtasksFilter');
+      filter.hidden = !selectedDate;
+      filter.textContent = '筛选 ' + selectedDate.slice(5) + ' ×';
+      byId('gtasksClearBtn').disabled = !tasks.some(task => task.completed);
+      const rows = tasks.filter(task => !selectedDate || task.due === selectedDate).map(task => {
+        const { id, list_id, title, due, completed } = task;
+        const row = makeNode('div', 'hub-row task-row');
+        const check = makeNode('button', 'task-check');
+        check.setAttribute('aria-label', (completed ? '标记未完成 ' : '完成 ') + title);
+        check.setAttribute('aria-pressed', String(completed));
+        check.onclick = () => writeGTasks({ action: 'toggle_task', id, completed: !completed, list_id });
+        const label = makeNode('span', 'task-title truncate', title);
+        label.title = [title, task.notes].filter(Boolean).join('\n');
+        row.append(check, label);
+        if (due) {
+          const overdue = !completed && due < today;
+          const when = makeNode('time', 'task-due' + (overdue ? ' overdue' : ''), due === today ? '今天' : due.slice(5));
+          when.dateTime = due;
+          when.title = (overdue ? '已过期 ' : '截止 ') + due;
+          row.append(when);
+        }
+        const remove = makeNode('button', 'task-delete', '×');
+        remove.setAttribute('aria-label', '删除 ' + title);
+        remove.onclick = () => writeGTasks({ action: 'delete_task', id, list_id });
+        row.append(remove);
         return row;
       });
-      if (!rows.length) rows.push(makeNode('p', 'agenda-empty', selectedDate ? '这一天暂无日程' : '暂无日程'));
-      byId('eventList').replaceChildren(...rows);
+      if (!rows.length) rows.push(makeNode('p', 'tasks-empty', selectedDate ? '这一天暂无待办' : '暂无待办，享受片刻轻松'));
+      gtasksList.replaceChildren(...rows);
     }
+
+    function setTaskFilter(date) {
+      const due = quickForm.elements.due;
+      if (!due.value || due.value === selectedDate) due.value = date;
+      selectedDate = date;
+      for (const day of byId('monthGrid').children) day.setAttribute('aria-pressed', String(selectedDate === day.dataset.date));
+      renderTaskRows();
+      gtasksList.scrollTop = 0;
+    }
+    byId('gtasksFilter').onclick = () => setTaskFilter('');
 
     function renderCalendar() {
       const [year, number] = month.split('-').map(Number);
       byId('monthTitle').textContent = year + ' 年 ' + number + ' 月';
       const first = new Date(month + '-01T12:00');
       const offset = (first.getDay() + 6) % 7;
-      const marked = new Set(hub.events.map(item => item.date));
+      const marked = new Map();
+      for (const task of currentTasks()) {
+        if (task.due) marked.set(task.due, Boolean(marked.get(task.due) || !task.completed));
+      }
       const buttons = [];
       for (const date = first; date.getMonth() === number - 1; date.setDate(date.getDate() + 1)) {
         const key = dateKey(date);
-        const button = makeNode('button', marked.has(key) ? 'has-event' : '');
+        const button = makeNode('button', marked.has(key) ? (marked.get(key) ? 'has-task' : 'has-task all-done') : '');
         if (!buttons.length) button.style.gridColumnStart = offset + 1;
         button.append(makeNode('span', '', date.getDate()));
         button.dataset.date = key;
-        button.setAttribute('aria-label', key + (marked.has(key) ? ' 有日程' : ''));
+        button.setAttribute('aria-label', key + (marked.has(key) ? (marked.get(key) ? ' 有待办' : ' 已完成') : ''));
         if (today === key) button.setAttribute('aria-current', 'date');
         button.setAttribute('aria-pressed', String(selectedDate === key));
-        button.onclick = () => {
-          selectedDate = selectedDate === key ? '' : key;
-          for (const day of buttons) day.setAttribute('aria-pressed', String(selectedDate === day.dataset.date));
-          renderAgenda();
-          byId('eventList').scrollTop = 0;
-        };
+        button.onclick = () => setTaskFilter(selectedDate === key ? '' : key);
         buttons.push(button);
       }
       byId('monthGrid').replaceChildren(...buttons);
-      renderAgenda();
+      renderTaskRows();
     }
 
     function changeMonth(step) {
@@ -4122,35 +4448,194 @@
       date.setMonth(date.getMonth() + step);
       if (date.getFullYear() < 1 || date.getFullYear() > 9999) return;
       month = step ? dateKey(date).slice(0, 7) : today.slice(0, 7);
+      if (quickForm.elements.due.value === selectedDate) quickForm.elements.due.value = '';
       selectedDate = '';
+      gtasksList.scrollTop = 0;
       renderCalendar();
     }
     byId('monthPrev').onclick = () => changeMonth(-1);
     byId('monthNext').onclick = () => changeMonth(1);
     byId('monthToday').onclick = () => changeMonth(0);
 
-    function toggleEventEditor(open) {
-      for (const child of eventEditor.parentElement.children) {
-        if (child !== eventEditor) child.inert = open;
+    // 只在任务或列表真正变化时重建，后台轮询不打断滚动和日期选择。
+    function applyGTasks(data) {
+      const listChanged = activeListId() !== (data.status.active_list_id || data.lists[0]?.id || '');
+      const tasksChanged = listChanged || JSON.stringify(gtasks.tasks) !== JSON.stringify(data.tasks);
+      if (JSON.stringify(gtasks.lists) !== JSON.stringify(data.lists)) {
+        gtasksSelect.replaceChildren(...data.lists.map(list => {
+          const option = makeNode('option', '', list.title);
+          option.value = list.id;
+          return option;
+        }));
       }
-      eventEditor.hidden = !open;
-      if (open) {
-        eventEditor.elements.title.value = '';
-        eventEditor.elements.date.value = selectedDate || (month === today.slice(0, 7) ? today : month + '-01');
-        eventEditor.elements.title.focus();
-      } else byId('addEvent').focus();
+      gtasks = { status: data.status, lists: data.lists, tasks: data.tasks };
+      gtasksSelect.value = activeListId();
+      if (listChanged) gtasksList.scrollTop = 0;
+      if (tasksChanged) renderCalendar();
+      renderGTasksStatus();
     }
-    byId('addEvent').onclick = () => toggleEventEditor(true);
-    eventEditor.querySelector('button').onclick = () => toggleEventEditor(false);
-    eventEditor.onsubmit = event => {
+
+    function showTasksError(error) {
+      const message = [401,403].includes(error.status) ? '请在短信 / 扩展中输入令牌' :
+        error.status === 404 ? '任务服务未启用' : '任务请求失败，请重试';
+      renderGTasksStatus(message);
+      if (gtasksLayer.classList.contains('open')) settingsMessage.textContent = message;
+    }
+
+    async function pollGTasks() {
+      if (gtasksWriting || document.hidden || (!panelAwake && localKiosk)) return;
+      const revision = ++gtasksRevision;
+      try {
+        const data = await DashboardDataAdapter.requestGTasks();
+        if (revision === gtasksRevision) applyGTasks(data);
+      } catch (error) {
+        if (revision === gtasksRevision) showTasksError(error);
+      }
+    }
+
+    function setTasksWriting(busy) {
+      gtasksWriting = busy;
+      gtasksList.inert = busy;
+      gtasksSelect.disabled = busy;
+      byId('gtasksSyncBtn').disabled = busy;
+      byId('gtasksClearBtn').disabled = busy || !currentTasks().some(task => task.completed);
+      quickForm.querySelector('button').disabled = busy;
+      for (const button of settings.querySelectorAll('button:not([data-copy])')) button.disabled = busy;
+    }
+
+    function resetGTasks() {
+      // 切换令牌或回退本地预览时立即丢弃上一个账户的视图和在途响应。
+      gtasksRevision++;
+      applyGTasks({ status: {}, lists: [], tasks: [] });
+      setTasksWriting(false);
+      quickForm.reset();
+      pollGTasks();
+    }
+
+    async function writeGTasks(body) {
+      if (gtasksWriting) return;
+      const revision = ++gtasksRevision;
+      setTasksWriting(true);
+      settingsMessage.textContent = '';
+      try {
+        const result = await DashboardDataAdapter.requestGTasks(body);
+        if (revision !== gtasksRevision) return;
+        if (body.action === 'build_auth_url') {
+          if (!result.auth_url) throw new Error('缺少授权链接');
+          return result;
+        }
+        // 兼容直接返回快照以及仅确认写入的后端。写入成功后单独处理刷新失败，避免重复新增。
+        const hasSnapshot = result.status && Array.isArray(result.lists) && Array.isArray(result.tasks);
+        if (hasSnapshot) applyGTasks(result);
+        if (!hasSnapshot || body.action === 'sync') {
+          try {
+            const data = await DashboardDataAdapter.requestGTasks();
+            if (revision !== gtasksRevision) return;
+            applyGTasks(data);
+          } catch (error) {
+            if (revision !== gtasksRevision) return;
+            showTasksError(error);
+          }
+        }
+        return result;
+      } catch (error) {
+        if (revision === gtasksRevision) showTasksError(error);
+      } finally {
+        if (revision === gtasksRevision) {
+          gtasksSelect.value = activeListId();
+          setTasksWriting(false);
+        }
+      }
+    }
+
+    gtasksSelect.onchange = () => writeGTasks({ action: 'select_list', list_id: gtasksSelect.value });
+    byId('gtasksSyncBtn').onclick = () => writeGTasks({ action: 'sync' });
+    byId('gtasksClearBtn').onclick = () => writeGTasks({ action: 'clear_completed', list_id: activeListId() });
+    quickForm.onsubmit = async event => {
       event.preventDefault();
-      const title = eventEditor.elements.title.value.trim();
-      if (!title) return eventEditor.elements.title.focus();
-      const date = eventEditor.elements.date.value;
-      month = date.slice(0, 7);
-      if (selectedDate) selectedDate = date;
-      saveHub('events', [...hub.events, { id: 'e' + Date.now(), title, date, tag: '待办' }]);
-      toggleEventEditor(false);
+      const fields = quickForm.elements;
+      const title = fields.title.value.trim();
+      if (!title) return fields.title.focus();
+      const due = fields.due.value;
+      if (!await writeGTasks({ action: 'add_task', title, due, list_id: activeListId() })) return;
+      if (fields.title.value.trim() === title) fields.title.value = '';
+      if (selectedDate && selectedDate !== due) setTaskFilter('');
+      if (fields.due.value === due) fields.due.value = selectedDate;
+      gtasksList.scrollTop = 0;
+    };
+
+    const authUrl = byId('gtasksAuthUrl');
+    const copyAuth = settings.querySelector('[data-copy="gtasksAuthUrl"]');
+    function resetTaskCredentials() {
+      settings.reset();
+      copyAuth.disabled = true;
+      settings.elements.proxy_url.value = gtasks.status.proxy_url || '';
+      settings.elements.account_hint.value = gtasks.status.account_hint || '';
+      settings.elements.client_id.placeholder = gtasks.status.client_id_hint || 'OAuth 客户端 ID';
+    }
+
+    function setGTasksOpen(open) {
+      const opener = byId('gtasksSettingsBtn');
+      gtasksLayer.classList.toggle('open', open);
+      opener.setAttribute('aria-expanded', String(open));
+      document.querySelectorAll('#pixelShiftStage > .nav-rail, #pixelShiftStage > .workspace').forEach(el => {
+        el.inert = open;
+      });
+      settingsMessage.textContent = '';
+      if (open) {
+        resetTaskCredentials();
+        settings.scrollTop = 0;
+      } else settings.reset();
+      (open ? byId('gtasksClose') : opener).focus({ preventScroll: true });
+    }
+    function closeGTasksSettings() {
+      if (gtasksLayer.classList.contains('open')) setGTasksOpen(false);
+    }
+    byId('gtasksSettingsBtn').onclick = () => setGTasksOpen(true);
+    byId('gtasksClose').onclick = closeGTasksSettings;
+    gtasksLayer.onclick = event => { if (event.target === gtasksLayer) closeGTasksSettings(); };
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') closeGTasksSettings(); });
+    for (const button of settings.querySelectorAll('[data-copy]')) {
+      button.onclick = async () => {
+        const input = byId(button.dataset.copy);
+        const copied = await writeClipboard(input.value);
+        if (!copied) input.select();
+        settingsMessage.textContent = copied ? '已复制' : '请手动复制选中的内容';
+      };
+    }
+
+    const taskField = name => settings.elements[name].value.trim();
+    function taskClient() {
+      return { client_id: taskField('client_id'), client_secret: taskField('client_secret'), proxy_url: taskField('proxy_url') };
+    }
+    byId('gtasksBuildUrl').onclick = async () => {
+      const result = await writeGTasks({ action: 'build_auth_url', ...taskClient(), redirect_uri: taskField('redirect_uri') });
+      if (!result || !gtasksLayer.classList.contains('open')) return;
+      authUrl.value = result.auth_url;
+      copyAuth.disabled = false;
+      settingsMessage.textContent = DashboardDataAdapter.mock ? '可复制模拟链接回填' : '请复制链接到浏览器完成授权';
+    };
+    settings.onsubmit = async event => {
+      event.preventDefault();
+      const refresh_token = taskField('refresh_token');
+      const input = taskField('code');
+      // 回调地址仅在本地解析，绝不跳转或加载授权地址。
+      const code = /[?#]/.test(input) ? new URLSearchParams(input.split(/[?#]/)[1]).get('code') : input;
+      if (!code && !refresh_token) {
+        settingsMessage.textContent = '请填写有效授权码、回调链接或 Refresh Token';
+        return;
+      }
+      const result = await writeGTasks({ action: 'configure_oauth', ...taskClient(), code: code || '',
+        refresh_token, account_hint: taskField('account_hint') });
+      if (!result || !gtasksLayer.classList.contains('open')) return;
+      resetTaskCredentials();
+      settingsMessage.textContent = gtasks.status.connected ? '已连接' : '已提交连接设置';
+    };
+    byId('gtasksDisconnect').onclick = async () => {
+      if (await writeGTasks({ action: 'disconnect' }) && gtasksLayer.classList.contains('open')) {
+        resetTaskCredentials();
+        settingsMessage.textContent = '已断开连接';
+      }
     };
 
     // 只缓存名片、日程及未同步字段。轮询不能覆盖尚未写回的离线编辑。
@@ -4182,7 +4667,6 @@
           /^\d{4}-\d{2}-\d{2}$/.test(item.date) && Number.isFinite(Date.parse(item.date)));
         if (JSON.stringify(events) !== JSON.stringify(hub.events)) {
           hub.events = events;
-          renderCalendar();
         }
       }
     }
@@ -4197,11 +4681,6 @@
       if (cached) {
         mergeHub(cached);
         for (const field of ['profile','events']) if (cached.dirty?.includes(field)) dirtyHub.add(field);
-      } else if (DashboardDataAdapter.mock) {
-        hub.events = [
-          { id: 'lab', title: '内核实验报告', date: dayFromNow(1), tag: 'DDL' },
-          { id: 'math', title: '高等数学测验', date: dayFromNow(8), tag: '考试' }
-        ];
       }
       if (DashboardDataAdapter.mock) {
         Object.assign(DashboardDataAdapter.mockHub, hub);
@@ -4217,7 +4696,6 @@
       hub[field] = value;
       dirtyHub.add(field);
       if (field === 'profile') renderProfile();
-      else renderCalendar();
       byId('hubSync').textContent = '正在保存…';
       cacheHub();
       const token = smsToken;
@@ -4567,6 +5045,7 @@
       if (tab === 'hub') {
         renderPlayer();
         pollHub();
+        pollGTasks();
       } else stopSynth();
       if (tab === 'docker') refreshDockerView();
       if (tab === 'network') refreshNetworkView();
@@ -4596,6 +5075,7 @@
       idleTimer = setTimeout(() => {
         closeInbox();
         closeControl();
+        closeGTasksSettings();
         if (currentTab !== 'clock') switchTab('clock');
       }, sec * 1000);
     }
@@ -4667,7 +5147,7 @@
     function triggerPixelShift() {
       shiftIdx = (shiftIdx + 1) % SHIFT_PATH.length;
       const [dx, dy] = SHIFT_PATH[shiftIdx];
-      document.getElementById('pixelShiftStage').style.transform = `translate(${dx}px, ${dy}px)`;
+      document.getElementById('pixelShiftStage').style.transform = `translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0)`;
       document.getElementById('btnShiftDemo').textContent = `微移 (${dx},${dy})`;
       document.getElementById('topShiftCapsule').textContent = `防烧屏 (${dx},${dy})`;
     }
@@ -4718,6 +5198,7 @@
       if (cvs.width !== targetW || cvs.height !== targetH) {
         cvs.width = targetW;
         cvs.height = targetH;
+        LucyLiveSceneEngine.staticFrame = false;
       }
     }
 
@@ -4821,10 +5302,15 @@
       confirmedControl.flipped = holeSide === 'right';
       renderControl();
       DashboardDataAdapter.subscribeOverview(renderOverview);
-      if (!DashboardDataAdapter.mock) initHub();
+      if (!DashboardDataAdapter.mock) {
+        initHub();
+        resetGTasks();
+      }
       setInterval(pollHub, 3000);
+      setInterval(() => { if (!DashboardDataAdapter.mock) pollGTasks(); }, 15000);
       setInterval(renderPlayer, 100);
-      byId('eventList').addEventListener('scroll', resetIdleClockTimer);
+      gtasksList.addEventListener('scroll', resetIdleClockTimer);
+      settings.addEventListener('scroll', resetIdleClockTimer);
     })();
   </script>
 </body>

@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <labwc_config>
   <theme>
+    <name>Munch-Dark</name>
+    <cornerRadius>9</cornerRadius>
+    <titlebar>
+      <layout>close,iconify,max:icon</layout>
+    </titlebar>
     <font place="ActiveWindow">
       <name>Noto Sans CJK SC</name>
       <size>10</size>
@@ -20,11 +25,23 @@
   </theme>
   <keyboard>
     <default />
+    <keybind key="A-Tab">
+      <action name="NextWindow" />
+    </keybind>
     <keybind key="W-Return">
       <action name="Execute" command="foot" />
     </keybind>
     <keybind key="W-d">
       <action name="Execute" command="fuzzel" />
+    </keybind>
+    <keybind key="W-e">
+      <action name="Execute" command="pcmanfm" />
+    </keybind>
+    <keybind key="W-b">
+      <action name="Execute" command="/usr/local/bin/munch-browser" />
+    </keybind>
+    <keybind key="W-m">
+      <action name="Execute" command="foot -e btop" />
     </keybind>
     <keybind key="A-F2">
       <action name="Execute" command="fuzzel" />

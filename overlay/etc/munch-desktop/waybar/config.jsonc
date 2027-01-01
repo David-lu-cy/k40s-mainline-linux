@@ -1,28 +1,77 @@
 {
   "layer": "top",
   "position": "top",
-  "height": 32,
-  "margin": "6 8 0 8",
-  "spacing": 4,
-  "modules-left": ["custom/hostname", "cpu", "custom/temperature", "memory"],
-  "modules-center": ["clock"],
-  "modules-right": ["custom/network", "custom/battery"],
+  "height": 38,
+  "margin": "7 10 0 10",
+  "spacing": 2,
+  "modules-left": [
+    "custom/hostname", "custom/launcher", "custom/term", "custom/browser",
+    "custom/files", "custom/editor", "custom/monitor", "custom/dashboard"
+  ],
+  "modules-center": [],
+  "modules-right": [
+    "cpu", "custom/temperature", "memory", "custom/network", "custom/battery", "clock"
+  ],
   "custom/hostname": {
     "exec": "hostname -s",
     "interval": 300,
+    "max-length": 10,
     "on-click": "fuzzel",
     "escape": true
   },
-  "cpu": { "format": "CPU {usage}%", "interval": 3 },
+  "custom/launcher": {
+    "format": "\uf009  应用",
+    "tooltip-format": "应用启动器  ·  Super+D",
+    "on-click": "fuzzel"
+  },
+  "custom/term": {
+    "format": "\uf120  终端",
+    "tooltip-format": "Foot  ·  Super+Enter",
+    "on-click": "foot"
+  },
+  "custom/browser": {
+    "format": "\uf0ac  网页",
+    "tooltip-format": "Chromium  ·  Super+B",
+    "on-click": "/usr/local/bin/munch-browser"
+  },
+  "custom/files": {
+    "format": "\uf07b  文件",
+    "tooltip-format": "PCManFM  ·  Super+E",
+    "on-click": "pcmanfm"
+  },
+  "custom/editor": {
+    "format": "\uf044  编辑",
+    "tooltip-format": "Mousepad 文本编辑器",
+    "on-click": "mousepad"
+  },
+  "custom/monitor": {
+    "format": "\uf201  监控",
+    "tooltip-format": "btop  ·  Super+M",
+    "on-click": "foot -e btop"
+  },
+  "custom/dashboard": {
+    "format": "\uf0e4  控制台",
+    "tooltip-format": "K40S 控制台  ·  127.0.0.1:8090",
+    "on-click": "/usr/local/bin/munch-browser http://127.0.0.1:8090"
+  },
+  "cpu": {
+    "format": "CPU {usage}%",
+    "interval": 3,
+    "on-click": "foot -e btop"
+  },
   "custom/temperature": {
     "exec": "/usr/local/sbin/munch-desktop-bar.py temperature",
     "interval": 5
   },
-  "memory": { "format": "内存 {percentage}%", "interval": 5 },
+  "memory": {
+    "format": "内存 {percentage}%",
+    "interval": 5,
+    "on-click": "foot -e htop"
+  },
   "custom/network": {
     "exec": "/usr/local/sbin/munch-desktop-bar.py network",
     "interval": 10,
-    "on-click": "xdg-open http://127.0.0.1:8090"
+    "on-click": "/usr/local/bin/munch-browser http://127.0.0.1:8090"
   },
   "custom/battery": {
     "exec": "/usr/local/sbin/munch-desktop-bar.py battery",

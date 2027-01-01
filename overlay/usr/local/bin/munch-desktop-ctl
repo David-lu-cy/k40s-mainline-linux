@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,18 @@ class Desktop:
                 return mode
         return DEFAULT_MODE
 
+    def apps(self):
+        """Report the installed commands used by the dock without starting them."""
+        def available(*names):
+            return next((name for name in names if self.live and shutil.which(name)), None)
+
+        return {
+            "browser": available("chromium", "chromium-browser"),
+            "files": available("pcmanfm"),
+            "editor": available("mousepad"),
+            "monitor": available("btop") if available("foot") else None,
+        }
+
     def mode(self, value, apply=False):
         if value is not None and not MODE.fullmatch(value):
             raise ValueError("expected WxH or WxH@Hz, e.g. 1920x1080@60Hz")
@@ -150,6 +163,7 @@ class Desktop:
             "password_ready": bool(read(self.password_file)),
             "rsa_ready": bool(read(self.etc / "rsa_key.pem")),
             "tls_ready": all(read(self.etc / f"tls_{part}.pem") for part in ("key", "cert")),
+            "apps": self.apps(),
             **processes,
         }
 
@@ -163,7 +177,10 @@ def self_test():
                 main(args, desktop)
             return out.getvalue().strip()
 
-        assert not json.loads(invoke("status", "--json"))["password_ready"]
+        status = json.loads(invoke("status", "--json"))
+        assert not status["password_ready"]
+        assert set(status["apps"]) == {"browser", "files", "editor", "monitor"}
+        assert "apps:" in invoke("status")
         invoke("password", "set", "test-only-pass")
         assert invoke("password", "show") == "test-only-pass"
         invoke("password", "rotate")
@@ -205,7 +222,11 @@ def main(argv=None, desktop=None):
             parser.error("requires Linux, use --self-test for offline validation")
     if args.command == "status":
         info = desktop.status()
-        print(json.dumps(info) if args.json else "\n".join(f"{k}: {v}" for k, v in info.items()))
+        if args.json:
+            print(json.dumps(info))
+        else:
+            info["apps"] = ", ".join(f"{key}={cmd or '-'}" for key, cmd in info["apps"].items())
+            print("\n".join(f"{k}: {v}" for k, v in info.items()))
     elif args.command == "password":
         if (args.action == "set") != (args.secret is not None):
             parser.error("only password set requires a password")

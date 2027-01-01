@@ -1291,7 +1291,7 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
                         i += 1
                     ast.parse("\n".join(py_block), filename=f"{sh.name}:PY")
                 else:
-                    m = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", lines[i])
+                    m = re.search(r"(?<!<)<<(?!<)-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", lines[i])
                     if m:
                         delim = m.group(1)
                         i += 1

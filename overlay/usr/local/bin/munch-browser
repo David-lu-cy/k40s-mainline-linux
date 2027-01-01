@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Open a URL in the headless Wayland session without invoking a shell."""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import shutil
+import sys
+
+HOME_URL = "http://127.0.0.1:8090"
+FLAGS = (
+    "--ozone-platform=wayland", "--enable-features=UseOzonePlatform",
+    "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage",
+    "--lang=zh-CN",
+)
+
+
+def command(url, browser, software):
+    if not browser:
+        return ["xdg-open", url]
+    flags = ["--disable-gpu", "--disable-gpu-compositing"] if software else []
+    return [browser, *FLAGS, *flags, url]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--print-cmd", action="store_true", help="print the quoted command and exit")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("url", nargs="?", default=HOME_URL)
+    args = parser.parse_args(argv)
+    if args.self_test:
+        assert command(HOME_URL, None, True) == ["xdg-open", HOME_URL]
+        assert "--disable-gpu" in command(HOME_URL, "chromium", True)
+        assert command(HOME_URL, "chromium-browser", False) == ["chromium-browser", *FLAGS, HOME_URL]
+        print("munch-browser self-test: PASS")
+        return
+
+    browser = next((name for name in ("chromium", "chromium-browser") if shutil.which(name)), None)
+    software = (os.getenv("WLR_RENDERER") == "pixman" or os.getenv("LIBGL_ALWAYS_SOFTWARE") == "1"
+                or not Path("/dev/dri/renderD128").exists())
+    cmd = command(args.url, browser, software)
+    if args.print_cmd:
+        print(shlex.join(cmd))
+        return
+    if software:
+        os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
+    try:
+        os.execvp(cmd[0], cmd)
+    except OSError as exc:
+        sys.exit(f"munch-browser: {exc}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Read K40S health, start selected failed services, or switch a power scene."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SCENES = {
+    "dorm": {"charge_mode": "desk60", "perf_mode": "balanced"},
+    "travel": {"charge_mode": "travel100", "perf_mode": "powersave"},
+}
+REPAIRABLE = ("munch-charge-guard", "munch-control-helper", "munch-dashboard",
+              "munch-kiosk", "munch-desktop")
+SERVICES = (*REPAIRABLE, "munch-usb-gadget", "munch-usb-dhcp", "munch-modem",
+            "munch-modem-daemon", "munch-zram", "docker", "munch-docker-stats",
+            "tailscaled", "ssh", "nftables")
+SYSTEMCTL = "/usr/bin/systemctl"
+
+
+def read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def obj(path: Path) -> dict:
+    try:
+        result = json.loads(read(path))
+        return result if isinstance(result, dict) else {}
+    except (ValueError, RecursionError):
+        return {}
+
+
+def integer(text: str):
+    try:
+        return int(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def probe(*args: str) -> str:
+    try:
+        result = subprocess.run(args, timeout=5, capture_output=True, encoding="utf-8",
+                                errors="replace", env=dict(os.environ, LC_ALL="C"))
+        return result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def services() -> tuple[dict, int]:
+    raw = probe(SYSTEMCTL, "show", "--property=Id,LoadState,ActiveState,MainPID",
+                *(name + ".service" for name in SERVICES))
+    states = dict.fromkeys(SERVICES, "unknown")
+    pid = 0
+    for section in raw.split("\n\n"):
+        row = dict(line.split("=", 1) for line in section.splitlines() if "=" in line)
+        name = row.get("Id", "").removesuffix(".service")
+        if name in states:
+            states[name] = (row.get("ActiveState", "unknown") if row.get("LoadState") == "loaded"
+                            else row.get("LoadState", "unknown"))
+        if name == "munch-usb-dhcp":
+            pid = integer(row.get("MainPID")) or 0
+    return states, pid
+
+
+def summary(root: Path) -> dict:
+    mem = dict(re.findall(r"^(MemTotal|MemAvailable|SwapFree):\s+(\d+)", read(root / "proc/meminfo"), re.M))
+    temps = {}
+    for sensor in sorted((root / "sys/class/thermal").glob("thermal_zone*")):
+        temp = integer(read(sensor / "temp"))
+        if temp is not None:
+            temps[read(sensor / "type") or sensor.name] = temp / 1000
+    slot = re.search(r"(?:^|\s)androidboot\.slot(?:_suffix)?=_?([ab])\b", read(root / "proc/cmdline"))
+    labels = root / "dev/disk/by-partlabel"
+    partitions = {name: (labels / name).exists()
+                  for name in ("boot_a", "boot_b", "modem_a", "modem_b", "super", "userdata")}
+    return {"kernel": platform.release(), "slot": slot[1] if slot else "unknown",
+            "partitions": partitions, "root": probe("findmnt", "-n", "-o", "SOURCE", "/"),
+            "boot": probe("findmnt", "-n", "-o", "SOURCE", "/boot"),
+            "memory_kib": {k: int(v) for k, v in mem.items()},
+            "hottest_c": max(temps.values(), default=None)}
+
+
+def group(metrics: dict, *conditions) -> dict:
+    advice = [message for ok, message in conditions if not ok]
+    return {"ok": not advice, "metrics": metrics, "advice": advice,
+            "percent": round(100 * (len(conditions) - len(advice)) / len(conditions))}
+
+
+def power(root: Path) -> dict:
+    guard = obj(root / "run/munch-power/charge_guard.json")
+    base = root / "sys/class/power_supply"
+    gauge = base / "bq27z561-0"
+    if not gauge.exists():
+        gauge = next((p for p in base.glob("*") if read(p / "type") == "Battery"), gauge)
+    capacity = integer(read(gauge / "capacity"))
+    raw = integer(read(gauge / "temp"))
+    temp = raw / 10 if raw is not None else None
+    online = integer(read(base / "pm8150b-charger/online"))
+    pmic = read(base / "pm8150b-charger/status")
+    mode = guard.get("charge_mode")
+    limit = 100 if mode == "travel100" else 60
+    full = capacity is not None and capacity >= limit
+    inhibit = full or (temp is not None and temp >= 42)
+    stamp = integer(guard.get("updated_ts")) or 0
+    metrics = {k: guard.get(k) for k in ("charge_mode", "stop_pct", "resume_pct", "bypass_active", "mode")}
+    metrics.update(capacity_pct=capacity, battery_c=temp, online=online, pmic=pmic,
+                   perf_mode=obj(root / "run/munch-control/state.json").get("perf_mode"))
+    return group(metrics,
+                 (guard.get("enabled") is True and 0 <= time.time() - stamp < 180,
+                  "检查 munch-charge-guard 的状态与采样时间"),
+                 (mode in ("desk60", "travel100") and guard.get("stop_pct") == limit,
+                  "用 scene dorm 恢复 60% 桌面阈值，出行用 scene travel"),
+                 (capacity is not None and 0 <= capacity <= 100 and online in (0, 1), "检查电量计和 PMIC 供电"),
+                 (temp is not None and temp <= 42, "检查电池温度传感器和散热，避免超过 42°C"),
+                 (online == 0 or (not inhibit and not metrics["bypass_active"])
+                  or (guard.get("bypass_active") is True and pmic == "Not charging"),
+                  "旁路快照与停充条件或 PMIC 状态不一致，检查充电守护"))
+
+
+def gateway_mode(root: Path, pid: int) -> str:
+    # Inspect the USB daemon snapshot/config first, falling back to legacy dnsmasq argv.
+    status = obj(root / "run/munch-usb/status.json") or obj(root / "var/lib/munch-usb/state.json")
+    if isinstance(status.get("tethering"), bool):
+        return "shared" if status["tethering"] else "direct"
+    conf = read(root / "run/munch-usb/dnsmasq.conf").splitlines()
+    if conf:
+        opts = {line.removeprefix("dhcp-option=").strip() for line in conf if line.startswith("dhcp-option=")}
+        if any(opt.startswith(("3,", "option:router,")) for opt in opts):
+            return "shared"
+        if opts.intersection(("3", "option:router")) and opts.intersection(("6", "option:dns-server")):
+            return "direct"
+    argv = read(root / f"proc/{pid}/cmdline").split("\0") if pid > 0 else []
+    if not argv or Path(argv[0]).name != "dnsmasq":
+        return "unknown"
+    options = {arg.removeprefix("--dhcp-option=") for arg in argv if arg.startswith("--dhcp-option=")}
+    if any(opt.startswith(("3,", "option:router,")) for opt in options):
+        return "shared"
+    if options.intersection(("3", "option:router")) and options.intersection(("6", "option:dns-server")):
+        return "direct"
+    return "unknown"
+
+
+def usb(root: Path, pid: int) -> dict:
+    link = root / "sys/class/net/usb0"
+    speed = next((read(p) for p in (root / "sys/class/udc").glob("*/current_speed")
+                  if read(p) not in ("", "unknown")), "unknown")
+    ncm = any((root / "sys/kernel/config/usb_gadget").glob("*/configs/*/ncm.*"))
+    carrier = read(link / "carrier") == "1"
+    qlen = integer(read(link / "tx_queue_len"))
+    fq = bool(re.search(r"\bqdisc fq\b", probe("tc", "qdisc", "show", "dev", "usb0")))
+    mode = gateway_mode(root, pid)
+    return group({"speed": speed, "ncm": ncm, "carrier": carrier, "fq": fq,
+                  "txqueuelen": qlen, "gateway": mode},
+                 (carrier and ncm, "检查 USB NCM 线缆和设备角色，不在线重绑"),
+                 (speed.startswith("super-speed"), "检查 USB 3.x 数据线与主机端口"),
+                 (fq and (qlen or 0) >= 1000, "检查 fq 和 txqueuelen，可用 munch-usb-ctl tune"),
+                 (mode == "direct", "核对 DHCP 网关与 DNS 选项，宿舍直连使用 scene dorm"))
+
+
+def mobile(root: Path) -> dict:
+    status = obj(root / "run/munch-modem/status.json")
+    rat = str(status.get("rat") or "")
+    sa = status.get("sa")
+    if not isinstance(sa, bool):
+        sa = False if "NSA" in rat.upper() else True if re.search(r"\bSA\b", rat.upper()) else None
+    link = root / "sys/class/net/rmnet_data0"
+    mtu = integer(read(link / "mtu"))
+    connected = read(link / "operstate") in ("up", "unknown") and bool(
+        probe("ip", "-o", "addr", "show", "dev", "rmnet_data0", "scope", "global"))
+    rules = probe("nft", "list", "chain", "inet", "filter", "forward")
+    clamp = "tcp option maxseg size set rt mtu" in rules
+    return group({"registered": status.get("registered"), "rat": rat, "sa": sa,
+                  "rmnet_data0": connected, "mtu": mtu, "mss_clamp": clamp},
+                 (status.get("registered") is True and "5G" in rat, "核对 SIM、5G 覆盖和基带注册状态"),
+                 (sa is True, "未确认独立组网，检查 5G SA 注册信息，单独的 5G NR 标记不足以判定"),
+                 (connected, "检查 rmnet_data0 全局地址和运营商 APN"),
+                 (mtu == 1400, "检查蜂窝 MTU，应为 1400"),
+                 (clamp, "核对 nftables forward 链 TCP MSS 钳制规则"))
+
+
+def storage(root: Path, device: str) -> dict:
+    import shutil
+
+    disk = shutil.disk_usage(root)
+    free = round(disk.free * 100 / disk.total, 1) if disk.total else 0
+    opts = probe("findmnt", "-n", "-o", "OPTIONS", "/").split(",")
+    features = probe("tune2fs", "-l", device) if device.startswith("/dev/") else ""
+    fast = ("fast_commit" in opts or bool(re.search(r"^Filesystem features:.*\bfast_commit\b", features, re.M)))
+    fast = fast and "nofast_commit" not in opts
+    stats = read(root / "sys/block/zram0/mm_stat").split()
+    original, compressed = (map(integer, stats[:2]) if len(stats) >= 2 else (None, None))
+    ratio = round(original / compressed, 2) if original and compressed else None
+    active = "/dev/zram0" in read(root / "proc/swaps")
+    return group({"free_pct": free, "free_mib": disk.free // 1048576, "fast_commit": fast,
+                  "zram_active": active, "zram_ratio": ratio},
+                 (free >= 10, "根分区可用空间低于 10%，检查容器与日志占用"),
+                 (fast, "核对 ext4 fast_commit 特性和挂载参数"),
+                 (active and original is not None, "检查 munch-zram 和 /proc/swaps"),
+                 (not original or (ratio is not None and ratio >= 1), "检查 ZRAM 压缩效率和内存压力"))
+
+
+def displays(root: Path, states: dict) -> dict:
+    ports = set()
+    for name in ("tcp", "tcp6"):
+        for line in read(root / "proc/net" / name).splitlines():
+            fields = line.split()
+            if len(fields) >= 4 and fields[3] == "0A":
+                ports.add(fields[1].split(":")[-1].upper())
+    kiosk = states["munch-kiosk"] == "active"
+    dashboard = states["munch-dashboard"] == "active" and f"{8090:04X}" in ports
+    desktop = states["munch-desktop"] == "active" and f"{5900:04X}" in ports
+    return group({"kiosk": kiosk, "dashboard_8090": dashboard, "desktop_5900": desktop},
+                 (kiosk, "检查物理屏 munch-kiosk 与 Wayland 会话"),
+                 (dashboard, "检查 Dashboard 和 8090 监听"),
+                 (desktop, "检查无头 Wayland、wayvnc 和 5900 监听"))
+
+
+def check(root: Path = Path("/")) -> dict:
+    states, pid = services()
+    system = summary(root)
+    failed = sorted(name for name, state in states.items() if state == "failed")
+    core = ("ssh", "nftables", "munch-charge-guard", "munch-control-helper")
+    checks = {
+        "power": power(root), "usb": usb(root, pid), "mobile": mobile(root),
+        "storage": storage(root, system["root"]), "display": displays(root, states),
+        "services": group({"states": states, "failed": failed},
+                          (not failed, "查看失败服务日志，先运行 heal --dry-run"),
+                          (all(states[s] == "active" for s in core), "核查 SSH、防火墙、充电与控制助手")),
+    }
+    score = round(sum(g["percent"] for g in checks.values()) / len(checks))
+    return {"score": score, "system": system, "checks": checks}
+
+
+def heal(dry_run: bool) -> list[str]:
+    states, _ = services()
+    if all(value == "unknown" for value in states.values()):
+        raise RuntimeError("systemd status unavailable")
+    actions = [unit for unit in REPAIRABLE if states.get(unit) == "failed"]
+    for name in actions:
+        if not dry_run:
+            subprocess.run([SYSTEMCTL, "start", name + ".service"], check=True, timeout=45)
+    return actions
+
+
+def publish(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            tmp.write(json.dumps(data).encode() + b"\n")
+            tmp.close()
+            name.chmod(0o644)
+            os.replace(name, path)
+        finally:
+            tmp.close()
+            name.unlink(missing_ok=True)
+
+
+def request(path: Path, fields: dict) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(4)
+        sock.connect(str(path))
+        sock.sendall(json.dumps(fields).encode() + b"\n")
+        with sock.makefile("rb") as stream:
+            line = stream.readline(1025)
+        if not line.endswith(b"\n") or len(line) > 1024:
+            raise ValueError("invalid control response")
+        result = json.loads(line)
+        if not isinstance(result, dict) or not result.get("ok") or not isinstance(result.get("control"), dict):
+            raise ValueError("control request rejected")
+        if not fields.items() <= result["control"].items():
+            raise ValueError("helper did not apply requested modes")
+
+
+DIRECT_DHCP = """[Service]
+ExecStart=
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --port=0 --interface=usb0 --bind-dynamic --dhcp-range=172.16.42.10,172.16.42.50,255.255.255.0,12h --dhcp-option=3 --dhcp-option=6 --pid-file=/run/dnsmasq-usb0.pid
+"""
+
+
+def direct_usb(root: Path) -> str:
+    states, pid = services()
+    mode = gateway_mode(root, pid)
+    if mode != "shared":
+        return mode
+    ctl = root / "usr/local/bin/munch-usb-ctl"
+    if ctl.is_file():
+        if states.get("munch-usb-dhcp") != "active":
+            return "unknown"
+        subprocess.run(["/usr/bin/python3", str(ctl), "tethering", "off"], timeout=30, check=True)
+        return "direct DHCP requested, renew client lease"
+    if not all(states.get(name) == "active" for name in ("munch-usb-gadget", "munch-usb-dhcp")):
+        return "unknown"
+    # Scoped to this boot. Do not reconfigure the interface or touch global forwarding.
+    conf = root / "run/systemd/system/munch-usb-dhcp.service.d/99-munch-dorm.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_bytes(DIRECT_DHCP.encode())
+    subprocess.run([SYSTEMCTL, "daemon-reload"], timeout=30, check=True)
+    subprocess.run([SYSTEMCTL, "try-restart", "munch-usb-dhcp.service"], timeout=30, check=True)
+    return "direct DHCP requested, renew client lease"
+
+
+def scene(name: str, root: Path = Path("/")) -> dict:
+    fields = SCENES[name]
+    directory = root / "run/munch-control"
+    path = directory / "control.sock"
+    try:
+        if not path.exists():
+            raise FileNotFoundError
+        request(path, fields)
+        transport = "socket"
+    except (FileNotFoundError, ConnectionRefusedError):
+        # A rejected or timed-out request is never silently treated as a success.
+        stop, resume = (60, 45) if name == "dorm" else (100, 95)
+        publish(root / "var/lib/munch-power/charge_mode.json",
+                {"charge_mode": fields["charge_mode"], "stop_pct": stop, "resume_pct": resume})
+        state = directory / "state.json"
+        publish(state, {**obj(state), **fields})
+        transport = "files: charge guard pending, rerun scene with helper online for CPU"
+    return {**fields, "transport": transport, "usb": direct_usb(root) if name == "dorm" else "unchanged"}
+
+
+def self_test() -> None:
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as td, patch.object(subprocess, "run") as run:
+        run.return_value.stdout = "Id=munch-dashboard.service\nLoadState=loaded\nActiveState=failed"
+        root = Path(td)
+        result = check(root)
+        assert 0 <= result["score"] < 100 and len(result["checks"]) == 6
+        assert heal(True) == ["munch-dashboard"]
+        assert all(c.args[0][1] != "start" for c in run.call_args_list)
+        scene("dorm", root)
+        assert obj(root / "var/lib/munch-power/charge_mode.json")["stop_pct"] == 60
+        scene("travel", root)
+        assert obj(root / "run/munch-control/state.json")["perf_mode"] == "powersave"
+    print("munch-health-doctor self-test: PASS")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("check").add_argument("--json", action="store_true")
+    commands.add_parser("heal").add_argument("--dry-run", action="store_true")
+    commands.add_parser("scene").add_argument("name", choices=SCENES)
+    args = parser.parse_args()
+    if bool(args.command) == args.self_test:
+        parser.error("choose a command or --self-test")
+    if args.self_test:
+        self_test()
+    elif args.command == "scene":
+        print(json.dumps(scene(args.name)))
+    elif args.command == "heal":
+        print(json.dumps({"dry_run": args.dry_run, "services": heal(args.dry_run)}))
+    else:
+        result = check()
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+            return
+        print(f"Health {result['score']}/100, kernel {result['system']['kernel']}")
+        for name, group_info in result["checks"].items():
+            print(name, "OK" if group_info["ok"] else "WARN", json.dumps(group_info["metrics"]))
+            for tip in group_info["advice"]:
+                print("  -", tip)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(f"munch-health-doctor: {exc}")

@@ -1,5 +1,10 @@
 #!/bin/sh
+# A single solid layer keeps the idle pixman desktop inexpensive to encode.
+if command -v swaybg >/dev/null 2>&1; then
+  swaybg -c '#192334' &
+fi
+
 # labwc -S owns the normal session. Allow autostart-only launches as well.
-if [ -n "$MUNCH_WAYVNC_CFG" ] && [ "$MUNCH_DESKTOP_SESSION_MANAGED" != 1 ]; then
+if [ -n "${MUNCH_WAYVNC_CFG:-}" ] && [ "${MUNCH_DESKTOP_SESSION_MANAGED:-}" != 1 ]; then
   /usr/local/sbin/munch-desktop-launch.sh --session &
 fi
