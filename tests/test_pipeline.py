@@ -1119,6 +1119,27 @@ class AuditTests(unittest.TestCase):
             reload_cmd.assert_called_once_with(["systemctl", "--no-block", "reload", "munch-modem.service"])
             self.assertIn("stall", log.call_args.args[0])
 
+    def test_ipv6_redial_flushes_stale_global_addrs(self):
+        rt = mock.Mock()
+        rt.open_sock.return_value = 42
+        settings = {0x25: socket.inet_pton(socket.AF_INET6, "2408:841e::1234") + bytes([64])}
+        rt.qmi_req.side_effect = [
+            (0, 0, {}),
+            (0, 0, {}),
+            (0, 0, {0x01: struct.pack("<I", 7)}),
+            (0, 0, settings),
+        ]
+        cmds = []
+        with (mock.patch.object(MODEM, "ensure_rmnet"),
+              mock.patch.object(MODEM.os, "close"),
+              mock.patch.object(MODEM, "run_cmd", side_effect=lambda c, **k: cmds.append(c) or (0, ""))):
+            bearer = MODEM.open_wds_bearer(rt, (3, 4), "3gnet", 6, 8, "rmnet_data0")
+        self.assertIsNotNone(bearer)
+        self.assertEqual(bearer["addr"], "2408:841e::1234")
+        flush_idx = cmds.index(["ip", "-6", "addr", "flush", "dev", "rmnet_data0", "scope", "global"])
+        add_idx = cmds.index(["ip", "-6", "addr", "replace", "2408:841e::1234/64", "dev", "rmnet_data0"])
+        self.assertLess(flush_idx, add_idx)
+
 
 class PipelineV2SelfCheckTests(unittest.TestCase):
     def test_unix_lf_line_endings(self) -> None:

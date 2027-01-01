@@ -560,6 +560,8 @@ def open_wds_bearer(
             addr = socket.inet_ntop(socket.AF_INET6, st[0x25][:16])
             pfx = st[0x25][16] or 64
             run_cmd(["ip", "link", "set", ifname, "mtu", str(eff_mtu), "up"])
+            # APN 重拨会换前缀，replace 只覆盖同地址，先清旧全球 IPv6 防无限叠加
+            run_cmd(["ip", "-6", "addr", "flush", "dev", ifname, "scope", "global"])
             run_cmd(["ip", "-6", "addr", "replace", f"{addr}/{pfx}", "dev", ifname])
             if set_default_route:
                 if len(st.get(0x26, b"")) >= 16:
