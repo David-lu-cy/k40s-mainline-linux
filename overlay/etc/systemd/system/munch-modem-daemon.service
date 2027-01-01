@@ -8,6 +8,7 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/munch-modem.conf
 ExecStart=/usr/bin/python3 /usr/local/sbin/munch-modem-daemon.py
 Restart=on-failure
 RestartSec=5

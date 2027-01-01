@@ -648,24 +648,60 @@ def parse_nas_serving_tlvs(tlvs: dict[int, bytes]) -> dict:
     }
 
 
-def build_webhook_payload(url: str, entry: dict, webhook_format: str = "auto", chat_id: str = "") -> dict:
-    fmt = webhook_format.strip().lower()
-    if fmt in ("", "auto"):
-        target = url.lower()
-        if "api.telegram.org/bot" in target:
-            fmt = "telegram"
-        elif "api.day.app" in target or "/bark" in target:
-            fmt = "bark"
-        elif "/message?token=" in target:
-            fmt = "gotify"
+def resolve_webhook_format(url: str, webhook_format: str = "auto") -> str:
+    fmt = webhook_format.strip().lower() or "auto"
+    if fmt != "auto":
+        return fmt
+    target = urllib.parse.urlsplit(url)
+    host = (target.hostname or "").lower()
+    path = target.path.lower()
+    if host == "api.telegram.org" and path.startswith("/bot"):
+        return "telegram"
+    if host == "api.day.app" or "/bark" in path:
+        return "bark"
+    if host == "qyapi.weixin.qq.com" and path == "/cgi-bin/webhook/send":
+        return "wecom"
+    if path.endswith("/message") and "token" in urllib.parse.parse_qs(target.query):
+        return "gotify"
+    return "generic"
 
+
+def validate_webhook_config(url: str, webhook_format: str = "auto", chat_id: str = "") -> str:
+    fmt = webhook_format.strip().lower() or "auto"
+    if fmt not in ("auto", "generic", "bark", "wecom", "telegram", "gotify"):
+        return "MUNCH_WEBHOOK_FORMAT must be auto, generic, bark, wecom, telegram or gotify"
+    if not url.strip():
+        return ""
+    try:
+        target = urllib.parse.urlsplit(url)
+        if target.scheme not in ("http", "https") or not target.hostname or target.port is not None and not 0 < target.port < 65536:
+            return "SMS_WEBHOOK_URL must be an HTTP(S) URL with a valid host and port"
+        query = urllib.parse.parse_qs(target.query)
+    except ValueError:
+        return "SMS_WEBHOOK_URL must be an HTTP(S) URL with a valid host and port"
+    resolved_fmt = resolve_webhook_format(url, fmt)
+    if resolved_fmt == "telegram":
+        if fmt == "auto" and (not target.path.startswith("/bot") or not target.path.endswith("/sendMessage")):
+            return "Telegram URL must use the /bot<token>/sendMessage endpoint"
+        if not query.get("chat_id", [chat_id.strip()])[0]:
+            return "Telegram requires MUNCH_WEBHOOK_CHAT_ID or a chat_id URL parameter"
+    if resolved_fmt == "wecom" and not query.get("key"):
+        return "Enterprise WeChat webhook URL requires a key parameter"
+    return ""
+
+
+def build_webhook_payload(url: str, entry: dict, webhook_format: str = "auto", chat_id: str = "") -> dict:
+    fmt = resolve_webhook_format(url, webhook_format)
     title = f"K40S 5G 短信 ({entry['from']})"
     if fmt == "bark":
         return {"title": title, "body": entry["text"], "group": "K40S-SMS"}
     if fmt == "gotify":
         return {"title": title, "message": entry["text"], "priority": 8}
+    text = f"K40S 5G 短信\nFrom: {entry['from']}\nTime: {entry['time']}\n{entry['text']}"
+    if fmt == "wecom":
+        return {"msgtype": "text", "text": {"content": text}}
     if fmt == "telegram":
-        payload = {"text": f"K40S 5G 短信\nFrom: {entry['from']}\nTime: {entry['time']}\n{entry['text']}"}
+        payload = {"text": text}
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
         recipient = query.get("chat_id", [chat_id.strip()])[0]
         if recipient:
@@ -700,6 +736,7 @@ def post_webhook(
 
             if code is not None:
                 if 200 <= code < 300:
+                    log("SMS webhook delivered")
                     return True
                 if code != 429 and not 500 <= code < 600:
                     break
@@ -1437,6 +1474,11 @@ def _self_test() -> None:
     assert build_webhook_payload("https://api.day.app/key", entry)["body"] == "测试"
     assert build_webhook_payload("https://example.invalid/message?token=x", entry)["priority"] == 8
     assert build_webhook_payload("https://api.telegram.org/botx/sendMessage?chat_id=42", entry)["chat_id"] == "42"
+    wecom_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test"
+    assert build_webhook_payload(wecom_url, entry)["text"]["content"].endswith("测试")
+    assert validate_webhook_config(wecom_url) == ""
+    assert validate_webhook_config("https://api.telegram.org/botx/sendMessage")
+    assert validate_webhook_config("https://api.telegram.org/botx/sendMessage", chat_id="42") == ""
     assert build_webhook_payload("https://example.invalid", entry) == entry
     print("munch-modem-daemon self-test: PASS")
 
@@ -1454,10 +1496,15 @@ def main() -> int:
         _self_test()
         return 0
     webhook = os.environ.get("SMS_WEBHOOK_URL", "") or cfg.get("SMS_WEBHOOK_URL", "")
+    webhook_format = os.getenv("MUNCH_WEBHOOK_FORMAT", cfg.get("MUNCH_WEBHOOK_FORMAT", "auto"))
+    webhook_chat_id = os.getenv("MUNCH_WEBHOOK_CHAT_ID", cfg.get("MUNCH_WEBHOOK_CHAT_ID", ""))
+    config_error = validate_webhook_config(webhook, webhook_format, webhook_chat_id)
+    if config_error:
+        log(f"SMS webhook disabled: {config_error}")
+        webhook = ""
     return ModemDaemon(
         args.apn, args.mtu, mux_id=args.mux_id, debug_pdu=args.debug_pdu, webhook_url=webhook,
-        webhook_format=os.getenv("MUNCH_WEBHOOK_FORMAT", cfg.get("MUNCH_WEBHOOK_FORMAT", "auto")),
-        webhook_chat_id=os.getenv("MUNCH_WEBHOOK_CHAT_ID", cfg.get("MUNCH_WEBHOOK_CHAT_ID", "")),
+        webhook_format=webhook_format, webhook_chat_id=webhook_chat_id,
     ).run()
 
 
