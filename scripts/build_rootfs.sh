@@ -105,6 +105,8 @@ if [[ "$UI_MODE" == "dashboard-a" ]]; then
     seatd cage cog wlopm wlr-randr bubblewrap xdg-dbus-proxy \
     libwpebackend-fdo-1.0-1 libgl1-mesa-dri \
     libegl-mesa0 mesa-vulkan-drivers fonts-noto-cjk
+  apt-get install -y --no-install-recommends chromium chromium-sandbox || \
+    echo "Chromium unavailable, using Cog for the kiosk" >&2
   systemctl enable seatd.service munch-kiosk.service
 fi
 

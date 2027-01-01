@@ -21,11 +21,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "munch"))
 import munch_control as control
+from munch_gtasks import GTasksEngine
 import munch_hub as hub
 import munch_power as power
 
 STATE_HUB_JSON = Path("/var/lib/munch-dashboard/hub.json")
 CHARGE_GUARD_JSON = Path("/run/munch-power/charge_guard.json")
+USB_STATUS_JSON = Path("/run/munch-usb/status.json")
+USB_DEFAULTS = {
+    "iface": "usb0", "mode": "routerless", "tethering": False, "os_desc": True,
+    "compatible_id": "WINNCM", "txqueuelen": 2000, "qdisc": "fq", "rps_cpus": "70",
+}
 PORT = int(os.environ.get("MUNCH_DASH_PORT", "8090"))
 BIND_HOST = os.environ.get("MUNCH_DASH_BIND", "::")
 WLOPM_ENABLED = os.environ.get("MUNCH_WLOPM", "1") != "0"
@@ -49,6 +55,7 @@ STATIC_MIME_TYPES = {
     "wallpaper.webp": "image/webp",
 }
 MAX_POST_BYTES = 65536
+MAX_TASKS_BYTES = 8 * 1024 * 1024
 
 
 def _detect_kernel_label() -> str:
@@ -89,7 +96,7 @@ def is_loopback_addr(addr: str) -> bool:
 class ScreenGuard:
     """Controls hardware backlight/DPMS state & listens to /dev/input/event* for instant wake."""
 
-    def __init__(self, state_file: Path = SCREEN_STATE_FILE) -> None:
+    def __init__(self, state_file: Path = SCREEN_STATE_FILE, sleep_guard_sec: float = 1.5) -> None:
         self.lock = threading.Lock()
         self.wake_event = threading.Event()
         self.state_file = state_file
@@ -98,6 +105,8 @@ class ScreenGuard:
         self.timeout_sec = 45
         self.target_pct = 35
         self.is_awake = True
+        self.sleep_guard_sec = float(sleep_guard_sec)
+        self.slept_at = -10.0
         self.last_active = time.monotonic()
         self.bl_dir = self._find_backlight()
         self.max_br = self._read_int(self.bl_dir / "max_brightness", 2047) if self.bl_dir else 2047
@@ -148,7 +157,10 @@ class ScreenGuard:
     def touch_wake(self) -> bool:
         woke = False
         with self.lock:
-            self.last_active = time.monotonic()
+            now = time.monotonic()
+            if not self.is_awake and (now - self.slept_at) < self.sleep_guard_sec:
+                return False
+            self.last_active = now
             if not self.is_awake:
                 self.is_awake = True
                 self._apply_panel_state(awake=True, pct=self.target_pct, flipped=self.flipped)
@@ -174,6 +186,7 @@ class ScreenGuard:
             if sleep_now:
                 self.always_on = False
                 self.is_awake = False
+                self.slept_at = time.monotonic()
                 self._apply_panel_state(awake=False, pct=0, flipped=self.flipped)
             else:
                 self.last_active = time.monotonic()
@@ -209,6 +222,7 @@ class ScreenGuard:
                 if not self.always_on and self.is_awake:
                     if time.monotonic() - self.last_active >= self.timeout_sec:
                         self.is_awake = False
+                        self.slept_at = time.monotonic()
                         self._apply_panel_state(awake=False, pct=0, flipped=self.flipped)
                         slept = True
             if slept and on_change:
@@ -272,8 +286,17 @@ def control_snapshot(screen: dict) -> dict:
         "charge_mode": hw.get("charge_mode", "desk60"),
         "torch": hw.get("torch", False),
         "torch_supported": hw.get("torch_supported", False),
+        "usb_tethering": bool(hw.get("usb_tethering", False)),
         **{key: screen[key] for key in ("brightness_pct", "always_on", "flipped")},
     }
+
+
+def usb_net_status() -> dict:
+    raw = power.read_object(USB_STATUS_JSON)
+    status = {k: raw[k] if type(raw.get(k)) is type(v) else v for k, v in USB_DEFAULTS.items()}
+    if status["tethering"] and "mode" not in raw:
+        status["mode"] = "tethering"
+    return status
 
 
 class MetricsCollector:
@@ -573,7 +596,20 @@ class MetricsCollector:
         self.cached_dns = dns
         self.cached_wifi_rssi = rssi_map
 
-    def _build_net_details(self, cur: dict[str, tuple[int, int]], modem_summary: str) -> dict:
+    @staticmethod
+    def _update_usb_card(details: dict, usb: dict) -> None:
+        for card in details["main"]:
+            if card["iface"] in ("usb0", usb["iface"]):
+                role = "USB 5G 共享 NAT" if usb["tethering"] else f"{usb['compatible_id']} · 免抢网关"
+                card["role"] = role
+                card["extra"] = f"{role} · {usb['qdisc']} · TX {usb['txqueuelen']} · RPS {usb['rps_cpus']}"
+                if card["status"].startswith("UP · "):
+                    card["status"] = f"UP · {role}"
+                if card["online"]:
+                    card["linkInfo"] = card["extra"]
+
+    def _build_net_details(self, cur: dict[str, tuple[int, int]], modem_summary: str, usb: dict | None = None) -> dict:
+        usb = usb or usb_net_status()
         best_if = ""
         best_metric = 10**9
         for ifc, (metric, _gw) in self.cached_routes.items():
@@ -582,6 +618,8 @@ class MetricsCollector:
                 best_if = ifc
 
         def _pick(prefixes: tuple[str, ...], default_name: str) -> str:
+            if default_name == "usb0" and usb["iface"] in cur:
+                return usb["iface"]
             matches = [k for k in sorted(cur.keys()) if k.startswith(prefixes)]
             for m in matches:
                 meta = self.cached_ifmeta.get(m, {})
@@ -635,7 +673,7 @@ class MetricsCollector:
                 "totalTraffic": self._fmt_bytes_pair(rx_b, tx_b) if present else "-",
             }
 
-        return {
+        details = {
             "primary": primary,
             "main": [
                 _card("5G 蜂窝网络", ("rmnet", "wwan", "mhi"), "rmnet_data0", "蜂窝数据通道", modem_summary),
@@ -648,8 +686,10 @@ class MetricsCollector:
                 _card("Docker 默认网桥", ("docker", "br-"), "docker0", "容器 NAT 网桥", "Bridge · nftables MSS Clamping"),
             ],
         }
+        self._update_usb_card(details, usb)
+        return details
 
-    def _network(self) -> tuple[dict, dict]:
+    def _network(self, usb: dict | None = None) -> tuple[dict, dict]:
         now = time.monotonic()
         cur: dict[str, tuple[int, int]] = {}
         net_dev = Path("/proc/net/dev")
@@ -695,7 +735,7 @@ class MetricsCollector:
             },
             "modem": modem_summary,
         }
-        return net_summary, self._build_net_details(cur, modem_summary)
+        return net_summary, self._build_net_details(cur, modem_summary, usb)
 
     @staticmethod
     def _battery(sysfs_root: Path = power.POWER_SUPPLY, json_path: Path | None = None) -> dict:
@@ -836,7 +876,8 @@ class MetricsCollector:
             up_p = Path("/proc/uptime")
             up_sec = float(up_p.read_text().split()[0]) if up_p.is_file() else 0.0
             cpu_info = self._cpu_and_temp()
-            net_summary, net_details = self._network()
+            usb = usb_net_status()
+            net_summary, net_details = self._network(usb)
             snap = {
                 "host": socket.gethostname(),
                 "kernel": KERNEL_LABEL,
@@ -848,6 +889,7 @@ class MetricsCollector:
                 "disk": self._storage(),
                 "net": net_summary,
                 "net_details": net_details,
+                "usb_net": usb,
                 "bat": self._battery(),
                 "docker": self._docker(),
                 "custom": custom,
@@ -865,6 +907,9 @@ class MetricsCollector:
             snap["custom"] = custom
             snap["sms"] = sms
             snap["screen"] = guard.status()
+            # A control POST can change the mode between full network samples.
+            snap["usb_net"] = usb_net_status()
+            self._update_usb_card(snap["net_details"], snap["usb_net"])
             self._encode_snapshots_unlocked(snap)
 
     def get_cached_bytes(self, include_sms: bool, guard: ScreenGuard) -> bytes:
@@ -935,8 +980,10 @@ def load_html_bytes(web_dir: Path | None = None) -> bytes:
 HTML_PAGE = load_html_bytes().decode("utf-8", errors="replace")
 
 
-def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=load_auth_token):
+def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=load_auth_token, gtasks_engine=None):
     control_lock = threading.Lock()
+    if gtasks_engine is None:
+        gtasks_engine = GTasksEngine()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
@@ -958,7 +1005,7 @@ def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=l
 
         def _send_json(self, obj: object, code: int = 200) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-            self._send_raw(raw, "application/json; charset=utf-8", code=code)
+            self._send_raw(raw, "application/json; charset=utf-8", code=code, cache_ctrl="no-store")
 
         def _has_valid_token(self) -> bool:
             expected = token_getter()
@@ -992,6 +1039,13 @@ def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=l
                 self._send_raw(raw, "application/json; charset=utf-8", code=200)
             elif clean_path == "/api/hub":
                 self._send_json(hub.load(STATE_HUB_JSON))
+            elif clean_path == "/api/gtasks":
+                try:
+                    result = gtasks_engine.get_state()
+                except (OSError, ValueError):
+                    self._send_json({"error": "service unavailable"}, 503)
+                    return
+                self._send_json(result)
             elif clean_path.startswith("/static/"):
                 fname = clean_path[len("/static/") :]
                 mime = STATIC_MIME_TYPES.get(fname)
@@ -1005,23 +1059,25 @@ def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=l
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            protected = path in ("/api/control", "/api/hub")
+            protected = path in ("/api/control", "/api/hub", "/api/gtasks")
             unauthorized = protected and not (self._has_valid_token() or self._is_trusted_local_kiosk())
+            # A complete bridge snapshot may be larger than a single dashboard control message.
+            limit = MAX_TASKS_BYTES if path == "/api/gtasks" and not unauthorized else MAX_POST_BYTES
             try:
                 n = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 n = -1
             # Drain bounded bodies before closing HTTP/1.0, including rejected
             # requests. Unread bytes can reset the connection and lose the 401.
-            payload = self.rfile.read(n) if 0 < n <= MAX_POST_BYTES else b""
+            payload = self.rfile.read(n) if 0 < n <= limit else b""
             if unauthorized:
                 self._send_json({"error": "Bearer token required"}, 401)
                 return
             if n < 0:
                 self._send_json({"error": "invalid Content-Length"}, 400)
                 return
-            if n > MAX_POST_BYTES:
-                self._send_json({"error": f"payload exceeds {MAX_POST_BYTES} bytes"}, 413)
+            if n > limit:
+                self._send_json({"error": f"payload exceeds {limit} bytes"}, 413)
                 return
             ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
@@ -1037,6 +1093,8 @@ def make_handler(guard: ScreenGuard, collector: MetricsCollector, token_getter=l
                 try:
                     if path == "/api/hub":
                         result = hub.update(STATE_HUB_JSON, body)
+                    elif path == "/api/gtasks":
+                        result = gtasks_engine.handle_action(body)
                     else:
                         control.validate(body, allow_screen=True)
                         with control_lock:
@@ -1120,7 +1178,8 @@ def _self_test() -> None:
             saved_net = collector.prev_net
 
             tok = "test-secret-token-123456"
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(guard, collector, token_getter=lambda: tok))
+            handler = make_handler(guard, collector, token_getter=lambda: tok, gtasks_engine=GTasksEngine(Path(td)))
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             port = srv.server_address[1]
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
@@ -1191,6 +1250,27 @@ def _self_test() -> None:
                 with urllib.request.urlopen(f"{base}/api/stats", timeout=3) as r:
                     st_after = json.loads(r.read().decode("utf-8"))
                     assert st_after["custom"][0]["label"] == "<u>GPU</u>"
+
+                # Tasks are readable offline. Only trusted writes may access the queue.
+                url = f"{base}/api/gtasks"
+                headers = {"Content-Type": "application/json", "Origin": "https://evil.example"}
+                add = b'{"action":"add_task","title":"offline"}'
+                try:
+                    urllib.request.urlopen(urllib.request.Request(url, add, headers), timeout=3)
+                    raise AssertionError("Expected 401")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 401 and json.load(e) == {"error": "Bearer token required"}
+                headers["Authorization"] = f"Bearer {tok}"
+                with urllib.request.urlopen(urllib.request.Request(url, add, headers), timeout=3) as r:
+                    assert json.load(r)["status"]["pending_ops"] == 1
+                login = json.dumps({"action": "build_auth_url", "client_id": "test-id",
+                                    "client_secret": "never-echo-this"}).encode()
+                for req in (urllib.request.Request(url, login, headers), url):
+                    with urllib.request.urlopen(req, timeout=3) as r:
+                        raw = r.read()
+                        assert json.loads(raw)["tasks"][0]["title"] == "offline"
+                        for private in (b"client_secret", b"access_token", b"refresh_token", b"never-echo-this"):
+                            assert private not in raw
             finally:
                 srv.shutdown()
                 srv.server_close()

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +24,9 @@ def write_number(path: Path, value: int) -> None:
 
 class Hardware:
     def __init__(self, root: Path = Path("/")) -> None:
+        self.root = root
+        self.usb_status = root / "run/munch-usb/status.json"
+        self.usb_state = root / "var/lib/munch-usb/state.json"
         self.sys = root / "sys"
         self.state_path = root / "run/munch-control/state.json"
         self.defaults = root / "etc/default/munch-charge-guard"
@@ -50,8 +54,24 @@ class Hardware:
         led = self.torch_node()
         self.state["torch_supported"] = led is not None
         self.state["torch"] = bool(led and power.read_int(led / "brightness"))
+        usb = power.read_object(self.usb_status)
+        if "tethering" not in usb:
+            usb = power.read_object(self.usb_state)
+        self.state["usb_tethering"] = bool(usb.get("tethering", False))
         power.publish(self.state_path, self.state)
         return dict(self.state)
+
+    def set_tethering(self, enabled: bool) -> None:
+        ctl = "/usr/local/bin/munch-usb-ctl"
+        if self.root == Path("/") and os.access(ctl, os.X_OK):
+            try:
+                subprocess.run([ctl, "tethering", "on" if enabled else "off"], check=True, timeout=10)
+            except subprocess.SubprocessError as exc:
+                raise OSError("USB control failed") from exc
+        else:
+            for path in (self.usb_state, self.usb_status):
+                power.publish(path, {**power.read_object(path), "tethering": enabled,
+                                     "mode": "tethering" if enabled else "routerless"})
 
     def set_performance(self, mode: str) -> None:
         policies = sorted((self.sys / "devices/system/cpu/cpufreq").glob("policy[0-9]*"))
@@ -90,6 +110,8 @@ class Hardware:
 
     def apply(self, fields: dict) -> dict:
         control.validate(fields)
+        if "usb_tethering" in fields:
+            self.set_tethering(fields["usb_tethering"])
         if "charge_mode" in fields:
             self.set_charge(fields["charge_mode"])
         if "perf_mode" in fields:
@@ -166,6 +188,13 @@ def _self_test() -> None:
         node("class/power_supply/bq27z561-0/temp", 350)
         status = node("class/power_supply/pm8150b-charger/status", "Charging")
         hw = Hardware(root)
+        assert hw.snapshot()["usb_tethering"] is False
+        assert hw.apply({"usb_tethering": True})["usb_tethering"] is True
+        assert power.read_object(hw.usb_status)["tethering"] is True
+        hw.usb_status.unlink()
+        assert hw.snapshot()["usb_tethering"] is True
+        assert hw.apply({"usb_tethering": False})["usb_tethering"] is False
+        assert power.read_object(hw.usb_state)["tethering"] is False
         hw.defaults.parent.mkdir(parents=True)
         for mode in control.PERF_MODES:
             hw.apply({"perf_mode": mode})

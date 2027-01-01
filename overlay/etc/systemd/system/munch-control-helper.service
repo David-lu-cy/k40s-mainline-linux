@@ -5,9 +5,9 @@ After=munch-charge-guard.service
 
 [Service]
 User=root
-RuntimeDirectory=munch-control
+RuntimeDirectory=munch-control munch-usb
 RuntimeDirectoryMode=0755
-StateDirectory=munch-power
+StateDirectory=munch-power munch-usb
 EnvironmentFile=-/etc/default/munch-charge-guard
 ExecStart=/usr/bin/python3 /usr/local/sbin/munch-control-helper.py
 NoNewPrivileges=yes

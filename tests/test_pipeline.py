@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import ast
+import base64
 import ctypes
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -25,6 +28,7 @@ import xml.etree.ElementTree as ET
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -42,6 +46,8 @@ def _load_module(name: str, path: Path):
 
 HELPER = _load_module("munch_control_helper", ROOT / "overlay/usr/local/sbin/munch-control-helper.py")
 PUSH = _load_module("push_host_companion", ROOT / "scripts/push_host_companion.py")
+BRIDGE = _load_module("sync_google_tasks", ROOT / "scripts/sync_google_tasks.py")
+GTASKS = BRIDGE.gtasks
 GUARD = _load_module("munch_charge_guard", ROOT / "overlay/usr/local/sbin/munch-charge-guard.py")
 DASH = _load_module("munch_dashboard", ROOT / "overlay" / "usr" / "local" / "bin" / "munch-dashboard.py")
 MODEM = _load_module("munch_modem_daemon", ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-modem-daemon.py")
@@ -362,6 +368,21 @@ class BypassPatchTests(unittest.TestCase):
 
 
 class HelperTests(unittest.TestCase):
+    def test_usb_ctl_command_and_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            hw = HELPER.Hardware(Path(td))
+            hw.root = Path("/")
+            ctl = "/usr/local/bin/munch-usb-ctl"
+            with (mock.patch.object(HELPER.os, "access", return_value=True),
+                  mock.patch.object(HELPER.subprocess, "run") as run):
+                for value in (True, False):
+                    hw.apply({"usb_tethering": value})
+                    run.assert_called_with([ctl, "tethering", "on" if value else "off"], check=True, timeout=10)
+                run.side_effect = subprocess.TimeoutExpired(ctl, 10)
+                with self.assertRaises(OSError):
+                    hw.apply({"usb_tethering": True})
+                self.assertFalse(hw.usb_status.exists())
+
     def test_hardware_modes_and_push_loopback(self):
         HELPER._self_test()
         PUSH.self_test()
@@ -422,6 +443,7 @@ class HelperTests(unittest.TestCase):
                     server.bind(path)
                 server.listen()
                 for fields, ok in [({"torch": True}, True), ({"command": "id"}, False),
+                                   ({"usb_tethering": True}, True), ({"usb_tethering": 1}, False),
                                    ({"always_on": True}, False), ({"torch": 1}, False)]:
                     with socket.socket(family) as client:
                         if os.name == "nt":
@@ -448,12 +470,14 @@ class DashboardControlTests(unittest.TestCase):
         self.addCleanup(td.cleanup)
         root = Path(td.name)
         self.hw = HELPER.Hardware(root)
+        self.enterContext(mock.patch.object(DASH, "USB_STATUS_JSON", self.hw.usb_status))
         self.enterContext(mock.patch.object(DASH, "STATE_HUB_JSON", root / "hub.json"))
         self.enterContext(mock.patch.object(DASH.control, "STATE_PATH", self.hw.state_path))
         self.request = self.enterContext(mock.patch.object(DASH.control, "request", side_effect=self.hw.apply))
         self.enterContext(mock.patch.object(DASH.ScreenGuard, "_find_backlight", return_value=None))
         guard = DASH.ScreenGuard(root / "screen")
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), DASH.make_handler(guard, DASH.MetricsCollector(), lambda: "auth"))
+        handler = DASH.make_handler(guard, DASH.MetricsCollector(), lambda: "auth", GTASKS.GTasksEngine(root))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.url = f"http://127.0.0.1:{srv.server_port}"
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -472,7 +496,7 @@ class DashboardControlTests(unittest.TestCase):
             return json.loads(response.read())
 
     def test_auth_validation_and_snapshot(self):
-        for endpoint in ("control", "hub"):
+        for endpoint in ("control", "hub", "gtasks"):
             for origin in ("https://evil.invalid", self.url + "@example.com", "http://localhost:8888"):
                 self.call(endpoint, {}, 401, Origin=origin)
             self.call(endpoint, [], 401, **{"Sec-Fetch-Site": "cross-site"})
@@ -489,13 +513,59 @@ class DashboardControlTests(unittest.TestCase):
                                        "always_on": True}, Origin=self.url)
         self.assertEqual(result, {"ok": True, "control": {
             "brightness_pct": 65, "perf_mode": "balanced", "charge_mode": "desk60", "torch": False,
-            "torch_supported": False, "flipped": True, "always_on": True,
+            "torch_supported": False, "usb_tethering": False, "flipped": True, "always_on": True,
         }})
         self.assertEqual(self.call("stats")["control"], result["control"])
         with mock.patch.object(DASH, "is_loopback_addr", return_value=False):
             result = self.call("control", {"sleep_now": True}, Authorization="Bearer auth")
         self.assertFalse(result["control"]["always_on"])
         self.assertFalse(self.call("stats")["screen"]["awake"])
+
+    def test_usb_control_and_stats(self):
+        for invalid in ("on", None, 1, [], 0):
+            self.call("control", {"usb_tethering": invalid}, 400)
+        self.request.assert_not_called()
+        stats = self.call("stats")
+        self.assertEqual(stats["usb_net"], {
+            "iface": "usb0", "mode": "routerless", "tethering": False, "os_desc": True,
+            "compatible_id": "WINNCM", "txqueuelen": 2000, "qdisc": "fq", "rps_cpus": "70",
+        })
+        HELPER.power.publish(self.hw.usb_status, {"txqueuelen": 3210})
+        for enabled, role in ((True, "USB 5G 共享 NAT"), (False, "WINNCM · 免抢网关")):
+            control = self.call("control", {"usb_tethering": enabled})["control"]
+            self.assertIs(control["usb_tethering"], enabled)
+            stats = self.call("stats")
+            self.assertEqual(stats["control"], control)
+            self.assertIs(stats["usb_net"]["tethering"], enabled)
+            self.assertEqual(stats["usb_net"]["txqueuelen"], 3210)
+            card = next(c for c in stats["net_details"]["main"] if c["iface"] == "usb0")
+            self.assertEqual(card["role"], role)
+            self.assertIn(role, card["extra"])
+            self.assertIs(HELPER.power.read_object(self.hw.usb_state)["tethering"], enabled)
+            collector = DASH.MetricsCollector()
+            collector.cached_ifmeta = {"enx0": {"oper": "UP"}, "usb0": {"oper": "UP"}}
+            details = collector._build_net_details({"enx0": (1, 2), "usb0": (3, 4)}, "")
+            self.assertEqual(details["main"][2]["iface"], "usb0")
+            self.assertIn(role, details["main"][2]["status"])
+            self.assertIn(role, details["main"][2]["linkInfo"])
+
+    def test_tasks_http_authorization_and_validation(self):
+        add = {"action": "add_task", "title": "local"}
+        with mock.patch.object(DASH, "is_loopback_addr", return_value=False):
+            self.assertEqual(self.call("gtasks", add, 401), {"error": "Bearer token required"})
+            self.call("gtasks", {"action": "bridge_sync", "pull_only": True}, 401, Authorization="Bearer wrong")
+            self.assertEqual(self.call("gtasks")["tasks"], [])
+            state = self.call("gtasks", add, Authorization="Bearer auth")
+        self.assertEqual(self.call("gtasks?read=1"), state)
+        self.assertEqual(state["status"]["pending_ops"], 1)
+        self.call("gtasks", {"action": "add_task", "title": ""}, 400)
+        self.call("gtasks", {"action": "unknown"}, 400)
+        login = self.call("gtasks", {"action": "build_auth_url", "client_id": "desktop-id",
+                                     "client_secret": "private-123"}, Origin=self.url)
+        self.assertIn("auth_url", login)
+        for response in (login, self.call("gtasks"), self.call("gtasks", {"action": "bridge_sync"})):
+            for secret in (*GTASKS.PRIVATE_KEYS, "private-123"):
+                self.assertNotIn(secret, json.dumps(response))
 
     def test_companion_to_dashboard(self):
         folder = DASH.STATE_HUB_JSON.parent
@@ -533,6 +603,440 @@ class DashboardControlTests(unittest.TestCase):
         self.assertEqual(self.call("hub"), result)
         DASH.STATE_HUB_JSON.write_bytes(b"{broken")
         self.assertEqual(self.call("hub"), default)
+
+
+class KioskTests(unittest.TestCase):
+    script = (ROOT / "overlay/usr/local/sbin/munch-kiosk-launch.sh").read_text(encoding="utf-8")
+
+    def test_manual_and_idle_sleep_ignore_noise(self):
+        with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(DASH.ScreenGuard, "_find_backlight", return_value=None),
+              mock.patch.object(DASH.time, "monotonic", return_value=10.0) as clock):
+            guard = DASH.ScreenGuard(Path(td) / "state")
+            for manual, now in ((True, 12.0), (False, 100.0)):
+                clock.return_value = now
+                last = guard.last_active
+                if manual:
+                    guard.set_state(sleep_now=True)
+                else:
+                    with (mock.patch.object(DASH.time, "sleep", side_effect=[None, KeyboardInterrupt()]),
+                          self.assertRaises(KeyboardInterrupt)):
+                        guard._idle_loop()
+                self.assertEqual(guard.slept_at, now)
+                guard.wake_event.clear()
+                with mock.patch.object(guard, "_apply_panel_state") as panel:
+                    for delta in (0, 0.1, 1.499):
+                        clock.return_value = now + delta
+                        self.assertFalse(guard.touch_wake())
+                        self.assertFalse(guard.is_awake)
+                        self.assertFalse(guard.wake_event.is_set())
+                        self.assertEqual(guard.last_active, last)
+                    panel.assert_not_called()
+                    clock.return_value = now + 1.5
+                    self.assertTrue(guard.touch_wake())
+                    self.assertTrue(guard.wake_event.is_set())
+                    self.assertFalse(guard.touch_wake())
+                    panel.assert_called_once()
+                    self.assertEqual(guard.last_active, now + 1.5)
+
+    def test_chromium_first_and_display_guard(self):
+        script = self.script
+        self.assertLess(script.index("command -v chromium "), script.index("command -v chromium-browser "))
+        self.assertLess(script.index("command -v chromium-browser "), script.index("command -v cog "))
+        for token in ("MUNCH_KIOSK_BROWSER", "MUNCH_KIOSK_NO_INPUT:-0", "WLR_NO_HARDWARE_CURSORS=1",
+                      "MUNCH_WEBKIT_DISABLE_DMABUF:-0", "--user-data-dir=", "--kiosk", "--no-first-run",
+                      "--no-default-browser-check", "--noerrdialogs", "--disable-infobars", "--disable-translate",
+                      "--disable-session-crashed-bubble", "--overscroll-history-navigation=0",
+                      "--check-for-update-interval=31536000", "--ozone-platform=wayland",
+                      "--enable-features=UseOzonePlatform", "--autoplay-policy=no-user-gesture-required",
+                      "--ignore-gpu-blocklist", "--enable-gpu-rasterization", "--enable-zero-copy",
+                      "--disable-gpu-driver-bug-workarounds", "--disable-gpu", "sleep 2",
+                      "date +%s", "NOW - LAST_CHANGE", "-ge 2", "LAST_FLIP", "LAST_AWAKE"):
+            self.assertIn(token, script)
+        self.assertIn("chromium chromium-sandbox", (ROOT / "scripts/build_rootfs.sh").read_text(encoding="utf-8"))
+
+    def shell(self):
+        shell = shutil.which("sh")
+        if not shell and os.name == "nt":
+            shell = Path(shutil.which("git")).parents[1] / "bin/sh.exe"
+        if not shell or not Path(shell).exists():
+            self.skipTest("POSIX shell unavailable")
+        return str(shell)
+
+    def test_browser_launch_with_mock_render_node(self):
+        shell = self.shell()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def shim(name, code):
+                path = root / name
+                path.write_bytes(("#!/bin/sh\n" + code + "\n").encode())
+                path.chmod(0o755)
+
+            def launch(browser="auto", no_input="0", code=0):
+                env = dict(os.environ, MUNCH_KIOSK_BROWSER=browser, MUNCH_KIOSK_NO_INPUT=no_input,
+                           MUNCH_WEBKIT_DISABLE_DMABUF="", WLR_LIBINPUT_NO_DEVICES="1")
+                proc = subprocess.run([shell, "./kiosk"], env=env, cwd=td, capture_output=True,
+                                      text=True, timeout=10)
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                return proc.stdout
+
+            shim("kiosk", 'PATH="$PWD"\nexport PATH\n' + self.script.replace("/dev/dri/renderD128", "./render"))
+            shim("cage", 'shift 2\nexec "$@"')
+            shim("sleep", 'echo "sleep $1"')
+            shim("curl", "exit 0")
+            for name in ("chromium", "chromium-browser", "cog"):
+                shim(name, 'echo "${0##*/} input=${WLR_LIBINPUT_NO_DEVICES:-0} '
+                           'dma=${WEBKIT_DISABLE_DMABUF_RENDERER:-unset} $*"')
+            (root / "render").touch()
+            gpu = launch()
+            self.assertIn("chromium input=0", gpu)
+            self.assertIn("--enable-zero-copy", gpu)
+            self.assertNotIn("--disable-gpu ", gpu)
+            self.assertIn("cog input=1 dma=0", launch("cog", "1", code=1))
+            (root / "render").unlink()
+            (root / "chromium").unlink()
+            software = launch()
+            self.assertIn("chromium-browser input=0", software)
+            self.assertIn("--disable-gpu ", software)
+            self.assertNotIn("--enable-zero-copy", software)
+            (root / "chromium-browser").unlink()
+            fallback = launch(code=1)
+            self.assertIn("cog input=0 dma=1", fallback)
+            self.assertTrue(fallback.endswith("sleep 2\n"))
+
+    def test_display_actions_coalesce_pending_changes(self):
+        shell = self.shell()
+        functions = self.script.split("run_browser()")[0].replace("/run/munch-dashboard/state", "state")
+        # The shell sees the same request multiple times, as on a 0.5 s poll.
+        harness = """
+tick=-1
+sleep() {
+  tick=$((tick + 1))
+  case $tick in
+    0) ;;
+    1|2|3|4) echo '0 0 1' >state ;;
+    5|6) echo '1 1 1' >state ;;
+    7|8|9) echo '1 0 1' >state ;;
+    10) echo '0 0 0' >state ;;
+    *) return 1 ;;
+  esac
+}
+date() { echo $((tick / 2)); }
+wlr-randr() {
+  if [ "$#" = 0 ]; then echo 'DSI-1 connected'; else echo "$tick $*"; fi
+}
+wlopm() { echo "$tick $*"; }
+sync_display
+"""
+        with tempfile.TemporaryDirectory() as td:
+            proc = subprocess.run([shell, "-s"], cwd=td, input=functions + harness,
+                                  capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [
+            "0 --output DSI-1 --transform 90", "4 --off *", "8 --on *",
+        ])
+
+
+class GoogleTasksTests(unittest.TestCase):
+    secrets = ("secret-private-123", "refresh-private-456", "access-private-789")
+    lists = [{"id": "@default", "title": "我的任务"}, {"id": "work", "title": "Work"}]
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.engine = GTASKS.GTasksEngine(self.root)
+        self.open = self.enterContext(mock.patch.object(urllib.request, "build_opener"))
+        self.network = self.open.return_value.open
+        self.network.side_effect = AssertionError("unexpected network access")
+
+    def safe(self, result):
+        for value in (*GTASKS.PRIVATE_KEYS, *self.secrets, "proxy-password"):
+            self.assertNotIn(value, json.dumps(result))
+        return result
+
+    def act(self, action, **params):
+        result = self.safe(self.engine.handle_action({"action": action, **params}))
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.safe(self.engine.get_state()), {k: result[k] for k in ("ok", "status", "lists", "tasks")})
+        return result
+
+    def respond(self, *responses):
+        self.network.side_effect = [
+            io.BytesIO(json.dumps(r).encode() if r is not None else b"") if not isinstance(r, Exception) else r
+            for r in responses
+        ]
+
+    def test_offline_crud_restart_and_list_scope(self):
+        initial = self.act("sync")
+        self.assertEqual(initial["status"], {
+            "configured": False, "connected": False, "mode": "offline", "account_hint": "",
+            "client_id_hint": "", "proxy_url": "", "active_list_id": "@default",
+            "last_sync_ts": 0, "sync_error": "", "pending_ops": 0,
+        })
+        self.assertEqual(initial["lists"], self.lists[:1])
+        task = self.act("add_task", title="  预约  ", due="2028-02-29")["tasks"][0]
+        self.assertEqual(task["title"], "预约")
+        self.assertEqual(task["notes"], "")
+        self.assertFalse(task["completed"])
+        self.assertGreater(task["updated_ts"], 0)
+        self.engine = GTASKS.GTasksEngine(self.root)
+        updated = self.act("update_task", id=task["id"], title="预约体检", notes="上午", due="")["tasks"][0]
+        self.assertEqual((updated["title"], updated["notes"], updated["due"]), ("预约体检", "上午", ""))
+        self.assertTrue(self.act("toggle_task", id=task["id"])["tasks"][0]["completed"])
+        self.act("select_list", list_id="work")
+        work = self.act("add_task", title="x" * 200)["tasks"][1]
+        self.assertEqual(work["list_id"], "work")
+        self.act("toggle_task", id=work["id"], completed=True)
+        self.assertEqual(self.act("clear_completed")["tasks"][0]["id"], task["id"])
+        self.assertEqual(self.act("delete_task", list_id="@default", id=task["id"])["tasks"], [])
+        result = self.act("bridge_sync", pull_only=True)
+        self.assertEqual(result["status"]["pending_ops"], 7)
+        self.assertEqual([op["action"] for op in result["pending_ops"]], [
+            "add_task", "update_task", "toggle_task", "add_task", "toggle_task", "clear_completed", "delete_task",
+        ])
+        self.assertEqual(len({op["op_id"] for op in result["pending_ops"]}), 7)
+        self.assertEqual(self.act("sync")["status"]["pending_ops"], 7)
+        self.network.assert_not_called()
+
+    def test_validation_is_atomic(self):
+        before = self.act("add_task", title="test")
+        task_id = before["tasks"][0]["id"]
+        for body in (
+            [], {}, {"action": []}, {"action": "select_list"}, {"action": "add_task", "title": " "},
+            {"action": "add_task", "title": "x" * 201}, {"action": "add_task", "title": 1},
+            {"action": "add_task", "title": "test", "due": "2027-02-29"},
+            {"action": "update_task", "id": task_id, "due": "20270102"},
+            {"action": "update_task", "id": task_id, "notes": []},
+            {"action": "toggle_task", "id": task_id, "completed": 1},
+            {"action": "delete_task", "id": task_id, "list_id": "work"},
+            {"action": "bridge_sync", "ack_ops": True}, {"action": "bridge_sync", "ack_ops": 2},
+            {"action": "bridge_sync", "ack_ops": 1, "snapshot": {"lists": [], "tasks": [1]}},
+            {"action": "build_auth_url", "client_id": "id", "proxy_url": "file:///" + self.secrets[0]},
+            {"action": "configure_oauth", "client_id": "id", "code": "http://localhost/callback?error=denied"},
+        ):
+            with self.subTest(body=body), self.assertRaises(ValueError) as ctx:
+                self.engine.handle_action(body)
+            self.safe(str(ctx.exception))
+            self.assertEqual(self.engine.get_state(), before)
+        with mock.patch.object(GTASKS.os, "replace", side_effect=OSError()), self.assertRaises(OSError):
+            self.act("delete_task", id=task_id)
+        self.assertEqual(self.engine.get_state(), before)
+        self.assertEqual(list(self.root.iterdir()), [self.engine.cache_path])
+
+    def test_code_callback_proxy_pagination_and_disconnect(self):
+        secret, refresh, access = self.secrets
+        proxy = "http://proxy-user:proxy-password@127.0.0.1:7890"
+        auth = self.act("build_auth_url", client_id="desktop-id", client_secret=secret, proxy_url=proxy)
+        parsed = urlsplit(auth["auth_url"])
+        self.assertEqual(parsed.hostname, "accounts.google.com")
+        params = parse_qs(parsed.query)
+        self.assertEqual(params["redirect_uri"], [GTASKS.DEFAULT_REDIRECT])
+        self.assertEqual(params["scope"], ["https://www.googleapis.com/auth/tasks"])
+        self.assertEqual(params["access_type"], ["offline"])
+        self.assertEqual(params["prompt"], ["consent"])
+        self.assertEqual(auth["status"]["proxy_url"], "http://127.0.0.1:7890")
+        self.respond(
+            {"refresh_token": refresh, "access_token": access, "expires_in": 3600},
+            {"items": self.lists[:1], "nextPageToken": "page+2"}, {"items": self.lists[1:]},
+            {"items": [{"id": "gone", "deleted": True}, {"id": "hidden", "hidden": True}], "nextPageToken": "more"},
+            {"items": [{"id": "a", "title": "阅读", "due": "2027-01-02T00:00:00Z", "notes": access,
+                        "status": "completed", "updated": "2027-01-01T00:00:00.000Z", "refresh_token": refresh}]},
+            {"items": [{"id": "b", "title": "work"}]},
+        )
+        result = self.act("configure_oauth", code=GTASKS.DEFAULT_REDIRECT + "?code=4%2Fab%2Bc&scope=x",
+                          account_hint="sample " + secret)
+        self.assertEqual(self.open.call_args.args[0].proxies, {"https": proxy})
+        requests = [c.args[0] for c in self.network.call_args_list]
+        self.assertEqual(requests[0].full_url, GTASKS.TOKEN_URL)
+        form = parse_qs(requests[0].data.decode())
+        self.assertEqual(form["code"], ["4/ab+c"])
+        self.assertEqual(form["client_secret"], [secret])
+        self.assertEqual(form["grant_type"], ["authorization_code"])
+        self.assertTrue(all(r.get_header("Authorization") == "Bearer " + access for r in requests[1:]))
+        self.assertIn("pageToken=page%2B2", requests[2].full_url)
+        self.assertIn("pageToken=more", requests[4].full_url)
+        self.assertIn("/lists/work/tasks", requests[5].full_url)
+        self.assertEqual(result["lists"], self.lists)
+        self.assertEqual([t["id"] for t in result["tasks"]], ["a", "b"])
+        self.assertEqual(result["tasks"][0]["due"], "2027-01-02")
+        self.assertTrue(result["tasks"][0]["completed"])
+        self.assertEqual(result["status"]["mode"], "google")
+        self.assertTrue(result["status"]["connected"] and result["status"]["configured"])
+        self.assertGreater(result["status"]["last_sync_ts"], 0)
+        self.assertEqual(GTASKS.read_private(self.engine.auth_path)["refresh_token"], refresh)
+        self.safe(GTASKS.read_private(self.engine.cache_path))
+        if os.name == "posix":
+            for path in (self.engine.auth_path, self.engine.cache_path):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        offline = self.act("disconnect")
+        self.assertFalse(self.engine.auth_path.exists())
+        self.assertFalse(offline["status"]["configured"] or offline["status"]["connected"])
+        self.assertEqual(offline["status"]["mode"], "offline")
+        self.assertEqual(offline["tasks"], result["tasks"])
+
+    def test_partial_failure_remaps_ids_and_retries_only_unconfirmed(self):
+        secret, refresh, access = self.secrets
+        task_id = self.act("add_task", title="first", due="2027-01-01")["tasks"][0]["id"]
+        self.act("toggle_task", id=task_id)
+        self.act("update_task", id=task_id, notes="edit", due="")
+        self.respond({"access_token": access}, {"id": "r/1"}, OSError(" ".join(self.secrets)))
+        failed = self.act("configure_oauth", client_id="id", client_secret=secret, refresh_token=refresh)
+        self.assertEqual(parse_qs(self.network.call_args_list[0].args[0].data.decode())["refresh_token"], [refresh])
+        inserted = self.network.call_args_list[1].args[0]
+        self.assertEqual(inserted.get_method(), "POST")
+        self.assertEqual(json.loads(inserted.data)["due"], "2027-01-01T00:00:00.000Z")
+        self.assertEqual(failed["tasks"][0]["id"], "r/1")
+        self.assertTrue(failed["status"]["sync_error"])
+        self.assertFalse(failed["status"]["connected"])
+        self.assertEqual(failed["status"]["pending_ops"], 2)
+        self.engine = GTASKS.GTasksEngine(self.root)
+        self.respond(OSError(" ".join(self.secrets)))
+        queued = self.act("add_task", title="second")
+        self.assertEqual(queued["status"]["pending_ops"], 3)
+        self.assertEqual(len(queued["tasks"]), 2)
+        self.network.reset_mock()
+        self.respond({}, {}, {"id": "r2"}, {"items": self.lists[:1]},
+                     {"items": [{"id": "r/1", "title": "first", "notes": "edit", "status": "completed"},
+                                {"id": "r2", "title": "second"}]})
+        synced = self.act("sync")
+        requests = [c.args[0] for c in self.network.call_args_list]
+        self.assertEqual([r.get_method() for r in requests], ["PATCH", "PATCH", "POST", "GET", "GET"])
+        self.assertTrue(requests[0].full_url.endswith("/tasks/r%2F1"))
+        self.assertEqual(json.loads(requests[0].data), {"status": "completed"})
+        self.assertEqual(json.loads(requests[1].data), {"notes": "edit", "due": None})
+        self.assertEqual(synced["status"]["pending_ops"], 0)
+        self.assertEqual(synced["status"]["sync_error"], "")
+        self.assertEqual([t["id"] for t in synced["tasks"]], ["r/1", "r2"])
+
+    def test_empty_page_and_invalid_timestamp_cannot_wipe_cache(self):
+        _, refresh, access = self.secrets
+        self.respond({"access_token": access}, {"items": self.lists[:1]},
+                     {"items": [{"id": "a", "title": "keep"}]})
+        initial = self.act("configure_oauth", client_id="desktop", refresh_token=refresh)
+        for bad in (None, {"items": [{"id": "a", "updated": 123}]}):
+            self.respond({"items": self.lists[:1]}, bad)
+            after = self.act("sync")
+            self.assertTrue(after["status"]["sync_error"])
+            self.assertEqual(after["tasks"], initial["tasks"])
+
+    def test_optimistic_cache_read_during_failed_upload(self):
+        self.respond({"access_token": self.secrets[2]}, {"items": self.lists[:1]}, {})
+        self.act("configure_oauth", client_id="desktop", refresh_token=self.secrets[1])
+
+        def inspect(request, timeout):
+            visible = self.engine.get_state()
+            self.assertEqual(visible["tasks"][0]["title"], "immediate")
+            self.assertEqual(visible["status"]["pending_ops"], 1)
+            raise TimeoutError("network offline")
+
+        self.network.side_effect = inspect
+        result = self.act("add_task", title="immediate")
+        self.assertEqual(result["status"]["pending_ops"], 1)
+        self.assertTrue(result["status"]["sync_error"])
+
+    def test_plain_code_401_refresh_delete_and_clear(self):
+        _, refresh, access = self.secrets
+        self.respond({"access_token": access, "refresh_token": refresh}, {"items": self.lists[:1]},
+                     {"items": [{"id": "a", "title": "test"}]})
+        self.act("configure_oauth", client_id="id", code="raw-code", redirect_uri="http://localhost:1234/ok")
+        form = parse_qs(self.network.call_args_list[0].args[0].data.decode())
+        self.assertEqual(form["code"], ["raw-code"])
+        self.assertEqual(form["redirect_uri"], ["http://localhost:1234/ok"])
+        self.respond(urllib.error.HTTPError("", 401, "expired", {}, None), {"access_token": "new-access"},
+                     None, {"items": self.lists[:1]}, {})
+        self.assertEqual(self.act("delete_task", id="a")["tasks"], [])
+        delete = self.network.call_args_list[-3].args[0]
+        self.assertEqual(delete.get_method(), "DELETE")
+        self.assertEqual(delete.get_header("Authorization"), "Bearer new-access")
+        self.respond(None, {"items": self.lists[:1]}, {})
+        self.act("clear_completed")
+        clear = self.network.call_args_list[-3].args[0]
+        self.assertEqual(clear.get_method(), "POST")
+        self.assertTrue(clear.full_url.endswith("/lists/@default/clear"))
+        self.assertIsNone(clear.data)
+
+    def test_bridge_merges_edits_during_upload_and_rejects_stale_ack(self):
+        task = self.act("add_task", title="one")["tasks"][0]
+        op = self.act("bridge_sync", pull_only=True)["pending_ops"][0]
+        self.act("update_task", id=task["id"], notes="newer")
+        other = self.act("add_task", title="second")["tasks"][1]
+        remote = {**task, "id": "google-id", "title": "renamed online"}
+        result = self.act("bridge_sync", snapshot={"lists": self.lists, "tasks": [remote], "account_hint": "A"},
+                          ack_ops=1, op_ids=[op["op_id"]], id_map={task["id"]: "google-id"})
+        self.assertEqual(result["status"]["mode"], "bridge")
+        self.assertTrue(result["status"]["connected"])
+        self.assertEqual(result["status"]["pending_ops"], 2)
+        self.assertEqual(result["tasks"][0]["title"], "renamed online")
+        self.assertEqual(result["tasks"][0]["notes"], "newer")
+        self.assertEqual(result["tasks"][1], other)
+        with self.assertRaises(ValueError):
+            self.act("bridge_sync", ack_ops=1, op_ids=[op["op_id"]])
+        self.assertEqual(self.act("bridge_sync", pull_only=True)["pending_ops"][0]["id"], "google-id")
+        self.assertEqual(self.act("disconnect")["tasks"], result["tasks"])
+        self.assertEqual(self.act("sync")["status"]["pending_ops"], 2)
+
+    def test_google_and_usb_opener_separation(self):
+        BRIDGE.Dashboard("http://127.0.0.1:8765", "dummy")
+        self.assertEqual(self.open.call_args.args[0].proxies, {})
+        GTASKS.GoogleTasksClient({}, self.engine.auth_path)
+        self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in self.open.call_args.args))
+        proxy = "http://localhost:7890"
+        GTASKS.GoogleTasksClient({}, self.engine.auth_path, proxy)
+        self.assertEqual(self.open.call_args.args[0].proxies, {"https": proxy})
+
+    def test_usb_interruption_after_insert_preserves_receipt(self):
+        task = self.act("add_task", title="one")["tasks"][0]
+        client = mock.Mock(auth_path=self.root / "token.json")
+        client.apply.return_value = "assigned"
+        client.snapshot.return_value = {"lists": self.lists, "tasks": [dict(task, id="assigned")]}
+        dashboard = mock.Mock()
+        dashboard.bridge.side_effect = [self.act("bridge_sync", pull_only=True), OSError("connection lost")]
+        with self.assertRaises(OSError):
+            BRIDGE.sync(dashboard, client)
+        dashboard.bridge.side_effect = lambda **fields: self.act("bridge_sync", **fields)
+        self.assertEqual(BRIDGE.sync(dashboard, client)["pending_ops"], 0)
+        client.apply.assert_called_once()
+        self.assertFalse((self.root / "ack.json").exists())
+
+
+class HostBridgeTests(unittest.TestCase):
+    def test_host_self_test(self):
+        proc = subprocess.run([sys.executable, str(ROOT / "scripts/sync_google_tasks.py"), "--self-test"],
+                              text=True, capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("self-test: PASS", proc.stdout)
+
+    def test_loopback_login_checks_state_and_pkce(self):
+        client = mock.Mock(auth={"client_id": "desktop-id"})
+        responses = []
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def consent(url):
+            params = parse_qs(urlsplit(url).query)
+            redirect = params["redirect_uri"][0]
+            self.assertEqual(urlsplit(redirect).hostname, "127.0.0.1")
+
+            with socket.create_connection(("127.0.0.1", urlsplit(redirect).port), timeout=3):
+                for state in ("wrong", params["state"][0]):
+                    target = redirect + "?" + urlencode({"state": state, "code": "test-code"})
+                    try:
+                        with opener.open(target, timeout=3) as response:
+                            responses.append(response.code)
+                    except urllib.error.HTTPError as exc:
+                        responses.append(exc.code)
+
+        with (mock.patch.object(BRIDGE.webbrowser, "open", side_effect=consent) as browser,
+              mock.patch("builtins.print")):
+            BRIDGE.login(client)
+        self.assertEqual(responses, [400, 200])
+        code, verifier = client.exchange.call_args.args
+        self.assertEqual(code, "test-code")
+        params = parse_qs(urlsplit(browser.call_args.args[0]).query)
+        hashed = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        self.assertEqual(params["code_challenge"], [hashed])
+        self.assertEqual(params["code_challenge_method"], ["S256"])
 
 
 class AuditTests(unittest.TestCase):
@@ -634,6 +1138,7 @@ class PipelineV2SelfCheckTests(unittest.TestCase):
             *sorted((ROOT / "overlay/usr/local/lib/munch").glob("*.py")),
             ROOT / "overlay/usr/local/sbin/munch-control-helper.py",
             ROOT / "scripts/push_host_companion.py",
+            ROOT / "scripts/sync_google_tasks.py",
             ROOT / "overlay/usr/local/sbin/munch-charge-guard.py",
             ROOT / "overlay" / "usr" / "local" / "bin" / "munch-dashboard.py",
             ROOT / "overlay" / "usr" / "local" / "sbin" / "munch-docker-stats.py",

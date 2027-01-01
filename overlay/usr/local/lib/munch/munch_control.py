@@ -9,7 +9,7 @@ from munch_power import CHARGE_MODES
 
 SOCKET_PATH = Path("/run/munch-control/control.sock")
 STATE_PATH = SOCKET_PATH.with_name("state.json")
-HARDWARE = {"perf_mode", "charge_mode", "brightness_pct", "torch"}
+HARDWARE = {"perf_mode", "charge_mode", "brightness_pct", "torch", "usb_tethering"}
 SCREEN = {"always_on", "flipped", "sleep_now"}
 PERF_MODES = ("powersave", "balanced", "performance")
 
@@ -41,7 +41,7 @@ def receive(conn: socket.socket) -> dict:
 
 def request(fields: dict) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(3)
+        conn.settimeout(12 if "usb_tethering" in fields else 3)
         conn.connect(str(SOCKET_PATH))
         conn.sendall(json.dumps(fields).encode() + b"\n")
         reply = receive(conn)
