@@ -21,7 +21,7 @@ DEFAULT = {
     ],
     "player": {
         "source": "builtin", "title": "Orbital Drift (Synthwave Lab)", "artist": "K40S Pocket Studio",
-        "album": "Mainline 7.4 Sessions", "playing": True, "position_sec": 0, "duration_sec": 180,
+        "album": "Mainline 7.4 Sessions", "cover": "", "playing": True, "position_sec": 0, "duration_sec": 180,
         "updated_ts": 0,
         "lrc": "[00:00.00] K40S Debian 13 ARM64 Pocket Lab\n[00:06.00] 骁龙 870 主线 Linux 7.4 静默护航\n"
                "[00:12.00] PM8150B 60% 旁路直供 · 零浮充发热",
@@ -62,7 +62,7 @@ def _merge(base: dict, patch: dict) -> dict:
                 if type(value) not in (int, float) or not 0 <= value <= 31536000:
                     raise ValueError("invalid player time")
             else:
-                obj[field] = _text(value, 32768 if field == "lrc" else 160)
+                obj[field] = _text(value, 32768 if field in ("lrc", "cover") else 160)
     events = patch.get("events", base["events"])
     if not isinstance(events, list):
         raise TypeError("invalid events")

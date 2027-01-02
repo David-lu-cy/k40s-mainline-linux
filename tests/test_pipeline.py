@@ -25,7 +25,7 @@ import unittest
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -251,15 +251,18 @@ class WebhookTests(unittest.TestCase):
         text = "K40S 5G 短信\nFrom: +86123456789\nTime: 2026-12-28 12:34:56\n验证码 864321"
         tg = "https://api.telegram.org/botsecret/sendMessage"
         generic = "https://example.invalid/hook"
+        wecom_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fictional"
+        wecom = {"msgtype": "text", "text": {"content": text}}
         for url, expected in (
             (generic, self.entry), ("https://api.day.app/secret", bark),
             ("https://example.invalid/bark/key", bark), (self.url, gotify),
-            (tg, {"text": text}), (tg + "?foo=1&chat_id=%40room", {"text": text, "chat_id": "@room"}),
+            (wecom_url, wecom), (tg, {"text": text}),
+            (tg + "?foo=1&chat_id=%40room", {"text": text, "chat_id": "@room"}),
         ):
             for fmt in ("auto", ""):
                 with self.subTest(url=url, fmt=fmt):
                     self.assertEqual(MODEM.build_webhook_payload(url, self.entry, fmt), expected)
-        for fmt, expected in (("bark", bark), ("generic", self.entry), ("gotify", gotify)):
+        for fmt, expected in (("bark", bark), ("generic", self.entry), ("gotify", gotify), ("wecom", wecom)):
             self.assertEqual(MODEM.build_webhook_payload(tg, self.entry, fmt), expected)
         self.assertEqual(MODEM.build_webhook_payload(generic, self.entry, "telegram", "-42"),
                          {"text": text, "chat_id": "-42"})
@@ -289,6 +292,35 @@ class WebhookTests(unittest.TestCase):
             modem.webhook_url = ""
             modem._notify_webhook_async(self.entry)
             worker.assert_called_once()
+
+    def test_configuration_validation(self) -> None:
+        tg = "https://api.telegram.org/botsecret/sendMessage"
+        wecom = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fictional"
+        for url, fmt, chat_id in (
+            ("", "auto", ""), (self.url, "auto", ""), (wecom, "auto", ""),
+            (tg, "auto", "-42"), (tg + "?chat_id=%40room", "auto", ""),
+            ("https://example.invalid/hook", "telegram", "42"),
+            ("http://127.0.0.1:8080/hook", "generic", ""),
+        ):
+            with self.subTest(valid=url, fmt=fmt):
+                self.assertEqual(MODEM.validate_webhook_config(url, fmt, chat_id), "")
+        for url, fmt, chat_id in (
+            ("ftp://example.invalid/hook", "auto", ""), ("https:///missing", "auto", ""),
+            ("https://example.invalid:99999/hook", "auto", ""), (self.url, "unknown", ""),
+            (tg, "auto", ""), ("https://api.telegram.org/botsecret/getMe", "auto", "42"),
+            (wecom.split("?", 1)[0], "auto", ""),
+        ):
+            with self.subTest(invalid=url, fmt=fmt):
+                self.assertTrue(MODEM.validate_webhook_config(url, fmt, chat_id))
+        service = (ROOT / "overlay/etc/systemd/system/munch-modem-daemon.service").read_text(encoding="utf-8")
+        self.assertIn("EnvironmentFile=-/etc/munch-modem.conf", service.splitlines())
+        cfg = {"SMS_WEBHOOK_URL": tg, "MUNCH_WEBHOOK_FORMAT": "auto"}
+        with (mock.patch.object(MODEM, "parse_kv_config", return_value=cfg),
+              mock.patch.object(sys, "argv", ["modem"]), mock.patch.object(MODEM, "ModemDaemon") as daemon,
+              mock.patch.object(MODEM, "log") as log, mock.patch.dict(os.environ, {}, clear=True)):
+            MODEM.main()
+            self.assertEqual(daemon.call_args.kwargs["webhook_url"], "")
+            self.assertNotIn("botsecret", str(log.call_args_list))
 
     def test_transient_failures_then_success(self) -> None:
         response = mock.MagicMock()
@@ -329,6 +361,60 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(opener.call_count, 1 + len(expected_delays))
         for secret in ("private-key", self.entry["from"], self.entry["text"]):
             self.assertNotIn(secret, str(log.call_args_list))
+
+    def test_loopback_wecom_end_to_end_retry_and_privacy(self) -> None:
+        requests = []
+        statuses = [500, 429, 200]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append((self.path, self.headers.get_content_type(), json.loads(body)))
+                self.send_response(statuses[len(requests) - 1])
+                self.end_headers()
+
+            def log_message(self, *args) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.03,), daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/cgi-bin/webhook/send?key=fictional"
+        msg = {"from": "+8613800000000", "text": "【测试】您的验证码为 123456",
+               "time": "2027-01-02 12:34:56", "concat": None}
+        delays = []
+        delivered = threading.Event()
+        real_post = MODEM.post_webhook
+
+        def post(*args):
+            return real_post(*args, sleep_fn=delays.append)
+
+        def record_log(message: str) -> None:
+            if message == "SMS webhook delivered":
+                delivered.set()
+
+        try:
+            with (mock.patch.object(MODEM, "QrtrRuntime"), mock.patch.object(MODEM.ModemDaemon, "_load_inbox"),
+                  mock.patch.object(MODEM.ModemDaemon, "_save_inbox"),
+                  mock.patch.object(MODEM, "post_webhook", side_effect=post),
+                  mock.patch.object(MODEM, "log", side_effect=record_log) as log):
+                modem = MODEM.ModemDaemon("auto", 1400, webhook_url=url, webhook_format="wecom")
+                self.assertTrue(modem._record_sms(msg, "fictional-loopback-test"))
+                self.assertTrue(delivered.wait(5))
+                logs = str(log.call_args_list)
+                expected = MODEM.build_webhook_payload(url, modem.inbox[0], "wecom")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(delays, [1, 2])
+        self.assertEqual(len(requests), 3)
+        for path, content_type, payload in requests:
+            self.assertEqual(path, "/cgi-bin/webhook/send?key=fictional")
+            self.assertEqual(content_type, "application/json")
+            self.assertEqual(payload, expected)
+        self.assertEqual(expected["msgtype"], "text")
+        self.assertIn("【测试】您的验证码为 123456", expected["text"]["content"])
+        for private in (msg["from"], msg["text"], url):
+            self.assertNotIn(private, logs)
 
 
 class BypassPatchTests(unittest.TestCase):
@@ -574,13 +660,14 @@ class DashboardControlTests(unittest.TestCase):
         self.call("hub", {"profile": {"name": "local"}, "events": []})
         with mock.patch.object(DASH, "STATE_CUSTOM_JSON", folder / "custom.json"):
             self.assertEqual(PUSH.main(["--once", "--token", "auth", "--url", self.url,
-                                        "--media-file", str(media)]), 0)
+                                        "--media-file", str(media), "--cover", "/static/wallpaper.png"]), 0)
             self.assertEqual(len(self.call("stats")["custom"]), 3)
         state = self.call("hub")
         self.assertEqual(state["profile"]["name"], "local")
         self.assertEqual(state["events"], [])
         self.assertEqual(state["player"]["source"], "host")
         self.assertEqual(state["player"]["position_sec"], 2.5)
+        self.assertEqual(state["player"]["cover"], "/static/wallpaper.png")
 
     def test_partial_hub(self):
         default = self.call("hub", Origin="http://example.invalid")

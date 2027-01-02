@@ -13,6 +13,12 @@ RULE='iifname "tailscale0" tcp dport { 22, 5900, 8090 } accept'
 
 die() { echo "tailscale: $*" >&2; exit 1; }
 
+apt_get() {
+    timeout 120s apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=15 \
+        -o Acquire::https::Timeout=15 "$@" ||
+        die "APT failed; connect Wi-Fi or restore 5G data first (USB-only has no public egress)"
+}
+
 # Require an active rule in the input chain. Ignore commented examples.
 check_input() {
     awk '
@@ -114,6 +120,7 @@ fi
 
 verify_config
 if [[ $mode == status ]]; then
+    command -v tailscale >/dev/null || die 'Tailscale is not installed; connect Wi-Fi or restore 5G data, then run the installer'
     systemctl is-active tailscaled || true
     sysctl net.ipv4.ip_forward
     tailscale status
@@ -133,18 +140,21 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -m 700 "$tmp/gnupg"
-apt-get update
-apt-get install -y --no-install-recommends curl ca-certificates gpg
-curl --proto '=https' --proto-redir '=https' -fsSL "$KEY_URL" -o "$tmp/key.gpg"
+apt_get update
+apt_get install -y --no-install-recommends curl ca-certificates gpg
+curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+    "$KEY_URL" -o "$tmp/key.gpg" ||
+    die "cannot download the Tailscale key; connect Wi-Fi or restore 5G data first"
 gpg --homedir "$tmp/gnupg" --batch --with-colons --show-keys "$tmp/key.gpg" |
     check_key || die 'unexpected Tailscale signing key, verify rotation manually'
 printf '%s\n' "$REPO" > "$tmp/list"
 install -D -m 0644 "$tmp/key.gpg" "$KEYRING"
 install -m 0644 "$tmp/list" "$SOURCE"
-apt-get update
-apt-get install -y --no-install-recommends tailscale
+apt_get update
+apt_get install -y --no-install-recommends tailscale
 systemctl enable --now tailscaled.service
-tailscale up
+tailscale up --timeout=20s ||
+    die 'login incomplete; open the authentication URL above, then rerun: tailscale up'
 if ((router)); then
     apt-get install -y --no-install-recommends ethtool
     systemctl daemon-reload

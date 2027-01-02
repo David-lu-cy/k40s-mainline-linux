@@ -226,17 +226,37 @@ def displays(root: Path, states: dict) -> dict:
                  (desktop, "检查无头 Wayland、wayvnc 和 5900 监听"))
 
 
+def tailscale_status(service: str) -> dict:
+    result = {"service": service, "backend": "not-installed", "online": None}
+    if service == "not-found":
+        return result
+    result["backend"] = "inactive"
+    if service != "active":
+        return result
+    try:
+        status = json.loads(probe("tailscale", "status", "--json"))
+        result["backend"] = status.get("BackendState") or "unknown"
+        self = status.get("Self")
+        result["online"] = self.get("Online") if isinstance(self, dict) else None
+    except (ValueError, AttributeError):
+        result["backend"] = "unknown"
+    return result
+
+
 def check(root: Path = Path("/")) -> dict:
     states, pid = services()
     system = summary(root)
     failed = sorted(name for name, state in states.items() if state == "failed")
     core = ("ssh", "nftables", "munch-charge-guard", "munch-control-helper")
+    tailscale = tailscale_status(states["tailscaled"])
     checks = {
         "power": power(root), "usb": usb(root, pid), "mobile": mobile(root),
         "storage": storage(root, system["root"]), "display": displays(root, states),
-        "services": group({"states": states, "failed": failed},
+        "services": group({"states": states, "failed": failed, "tailscale": tailscale},
                           (not failed, "查看失败服务日志，先运行 heal --dry-run"),
-                          (all(states[s] == "active" for s in core), "核查 SSH、防火墙、充电与控制助手")),
+                          (all(states[s] == "active" for s in core), "核查 SSH、防火墙、充电与控制助手"),
+                          (states["tailscaled"] != "active" or tailscale["backend"] == "Running",
+                           "Tailscale 已启动但未接入；运行 tailscale up 并完成浏览器登录")),
     }
     score = round(sum(g["percent"] for g in checks.values()) / len(checks))
     return {"score": score, "system": system, "checks": checks}

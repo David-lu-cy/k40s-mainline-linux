@@ -88,19 +88,19 @@ def post(url: str, path: str, token: str, data: object) -> None:
 
 
 def player(args, elapsed: float) -> dict | None:
-    if not (args.title or args.artist or args.album or args.lrc_file or args.media_file):
+    if not (args.title or args.artist or args.album or args.cover or args.lrc_file or args.media_file):
         return None
     state = json.loads(args.media_file.read_text(encoding="utf-8-sig")) if args.media_file else {}
     if not isinstance(state, dict):
         raise TypeError("media file must be a player object")
     defaults = {"title": args.lrc_file.stem if args.lrc_file else "", "artist": "", "album": "",
-                "playing": True, "position_sec": 0, "duration_sec": 0, "lrc": ""}
+                "cover": "", "playing": True, "position_sec": 0, "duration_sec": 0, "lrc": ""}
     for key, default in defaults.items():
         arg = getattr(args, key, None)
         defaults[key] = state.get(key, default) if arg is None else arg
     if args.lrc_file:
         defaults["lrc"] = args.lrc_file.read_text(encoding="utf-8-sig")
-    if not all(isinstance(defaults[k], str) for k in ("title", "artist", "album", "lrc")):
+    if not all(isinstance(defaults[k], str) for k in ("title", "artist", "album", "cover", "lrc")):
         raise ValueError("expected text metadata")
     if type(defaults["playing"]) is not bool:
         raise ValueError("expected playing boolean")
@@ -110,6 +110,7 @@ def player(args, elapsed: float) -> dict | None:
     if defaults["playing"] and not args.media_file:
         position += elapsed
     defaults["position_sec"] = min(position, duration) if duration else position
+    defaults["cover"] = defaults["cover"][:32768]
     defaults["lrc"] = defaults["lrc"][:32768]
     return defaults | {"source": "host", "updated_ts": int(time.time())}
 
@@ -168,7 +169,7 @@ def main(argv=None) -> int:
     auth = parser.add_mutually_exclusive_group()
     auth.add_argument("--token")
     auth.add_argument("--token-file", type=Path)
-    for field in ("title", "artist", "album"):
+    for field in ("title", "artist", "album", "cover"):
         parser.add_argument("--" + field)
     parser.add_argument("--lrc-file", type=Path)
     parser.add_argument("--media-file", type=Path, help="JSON player object, re-read on every push")
