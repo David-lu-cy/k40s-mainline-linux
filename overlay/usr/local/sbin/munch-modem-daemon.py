@@ -51,6 +51,7 @@ QMI_IND = 0x04
 SVC_WDS = 1
 SVC_NAS = 3
 SVC_WMS = 5
+SVC_WDA = 26
 SVC_IMSD = 770
 
 IMSD_START_CONNECTION = 0x0020
@@ -457,6 +458,46 @@ class QrtrRuntime:
                 st, code = qmi_result(rtlvs)
                 return st, code, rtlvs
         return None
+
+
+def prepare_qmap(rt: QrtrRuntime) -> bool:
+    """Negotiate PCIe framing before *any* WDS bearer, including IMS."""
+    endpoint = struct.pack("<II", EP_TYPE_PCIE, EP_IFACE)
+    # Match sdx55-qmi connect: raw IP in both directions, 32 datagrams / 31 KiB DL.
+    raw_ip, qmap = struct.pack("<I", 2), struct.pack("<I", 5)
+    request = (pack_tlv(0x11, raw_ip) + pack_tlv(0x12, qmap) + pack_tlv(0x13, qmap)
+               + pack_tlv(0x15, struct.pack("<I", 32)) + pack_tlv(0x16, struct.pack("<I", 31744))
+               + pack_tlv(0x17, endpoint))
+    # sdx55-boot is Type=simple. Its QRTR services may still be registering.
+    deadline = time.monotonic() + 45
+    while not (target := rt.lookup(SVC_WDA, timeout=2.0)):
+        if time.monotonic() >= deadline:
+            log("WARNING: WDA service unavailable, QMAP unverified")
+            return False
+        time.sleep(1)
+
+    fd = rt.open_sock()
+    if fd < 0:
+        log("WARNING: cannot open WDA socket, QMAP unverified")
+        return False
+    try:
+        # An active bearer can pin raw IP even when SET reports success.
+        # Read the actual endpoint format on startup and after each attempt.
+        for attempt in range(4):
+            if attempt:
+                if attempt > 1:
+                    time.sleep(1)
+                rt.qmi_req(fd, target, 0x0020, request, timeout=2.0)
+            res = rt.qmi_req(fd, target, 0x0021, pack_tlv(0x10, endpoint), timeout=2.0)
+            if res and res[0] == 0:
+                fmt = res[2]
+                if fmt.get(0x11) == raw_ip and fmt.get(0x12) == fmt.get(0x13) == qmap:
+                    log(f"WDA PCIe {EP_IFACE}: raw-ip UL/DL QMAP verified")
+                    return True
+        log(f"WARNING: WDA PCIe {EP_IFACE} did not confirm UL/DL QMAP, check active bearers")
+        return False
+    finally:
+        os.close(fd)
 
 
 def run_cmd(args: list[str], timeout: float = 5.0) -> tuple[int, str]:
@@ -1450,11 +1491,14 @@ def main() -> int:
     ap.add_argument("--mtu", type=int, default=int(cfg.get("MTU", "1400") or "1400"), help="Fallback MTU for rmnet links")
     ap.add_argument("--mux-id", type=int, default=int(cfg.get("MUX_ID", "8") or "8"), help="RMNET mux ID for dual-stack PDN")
     ap.add_argument("--debug-pdu", action="store_true", help="Enable raw PDU diagnostic log")
+    ap.add_argument("--prepare-qmap", action="store_true", help="Set and verify WDA framing before starting WDS")
     ap.add_argument("--self-test", action="store_true", help="Run protocol/PDU self-tests")
     args = ap.parse_args()
     if args.self_test:
         _self_test()
         return 0
+    if args.prepare_qmap:
+        return 0 if prepare_qmap(QrtrRuntime()) else 1
     webhook = os.environ.get("SMS_WEBHOOK_URL", "") or cfg.get("SMS_WEBHOOK_URL", "")
     return ModemDaemon(
         args.apn, args.mtu, mux_id=args.mux_id, debug_pdu=args.debug_pdu, webhook_url=webhook,

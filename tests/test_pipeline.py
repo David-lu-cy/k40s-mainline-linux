@@ -1039,6 +1039,66 @@ class HostBridgeTests(unittest.TestCase):
         self.assertEqual(params["code_challenge_method"], ["S256"])
 
 
+class ModemQmapTests(unittest.TestCase):
+    def setUp(self):
+        self.rt = mock.Mock()
+        self.rt.lookup.return_value = (3, 55)
+        self.rt.open_sock.return_value = 42
+        self.close = self.enterContext(mock.patch.object(MODEM.os, "close"))
+        self.enterContext(mock.patch.object(MODEM.time, "sleep"))
+        self.enterContext(mock.patch.object(MODEM, "log"))
+        self.ready = {0x11: struct.pack("<I", 2), 0x12: struct.pack("<I", 5), 0x13: struct.pack("<I", 5)}
+        self.disabled = self.ready | {0x12: bytes(4), 0x13: bytes(4)}
+
+    def test_service_prepares_before_ims_ipv6_and_ipv4(self):
+        units = ROOT / "overlay/etc/systemd/system"
+        daemon = (units / "munch-modem-daemon.service").read_text(encoding="utf-8")
+        ipv4 = (units / "munch-modem.service").read_text(encoding="utf-8")
+        self.assertIn("ExecStartPre=-/usr/bin/python3 /usr/local/sbin/munch-modem-daemon.py --prepare-qmap", daemon)
+        for key in ("After", "Requires"):
+            self.assertRegex(ipv4, rf"(?m)^{key}=.*\bmunch-modem-daemon\.service\b")
+        with (mock.patch.object(sys, "argv", ["modem", "--prepare-qmap"]),
+              mock.patch.object(MODEM, "QrtrRuntime", return_value=self.rt),
+              mock.patch.object(MODEM, "ModemDaemon") as daemon_cls):
+            self.rt.qmi_req.return_value = (0, 0, self.ready)
+            self.assertEqual(MODEM.main(), 0)
+            daemon_cls.assert_not_called()
+        # No SET when restarting with a working endpoint.
+        self.rt.qmi_req.assert_called_once_with(42, (3, 55), 0x21, MODEM.pack_tlv(0x10, struct.pack("<II", 3, 4)), timeout=2.0)
+        self.close.assert_called_once_with(42)
+
+    def test_wda_waits_for_service_and_checks_actual_format_after_set(self):
+        self.rt.lookup.side_effect = [None, (3, 55)]
+        self.rt.qmi_req.side_effect = [
+            (0, 0, self.disabled), (0, 0, self.ready), (0, 0, self.disabled),
+            (0, 0, self.ready), (0, 0, self.ready),
+        ]
+        self.assertTrue(MODEM.prepare_qmap(self.rt))
+        self.rt.lookup.assert_called_with(26, timeout=2.0)
+        calls = self.rt.qmi_req.call_args_list
+        self.assertEqual([c.args[2] for c in calls], [0x21, 0x20, 0x21, 0x20, 0x21])
+        self.assertEqual(MODEM.parse_tlvs(calls[1].args[3]), self.ready | {
+            0x15: struct.pack("<I", 32), 0x16: struct.pack("<I", 31744), 0x17: struct.pack("<II", 3, 4),
+        })
+        self.close.assert_called_once_with(42)
+
+    def test_wda_rejects_partial_or_missing_readback_and_stops_retrying(self):
+        for res in (None, (1, 48, self.ready), (0, 0, self.disabled),
+                    (0, 0, self.ready | {0x13: bytes(4)}), (0, 0, {0x12: self.ready[0x12]})):
+            with self.subTest(res=res):
+                self.rt.qmi_req.reset_mock()
+                self.rt.qmi_req.return_value = res
+                self.assertFalse(MODEM.prepare_qmap(self.rt))
+                self.assertEqual(self.rt.qmi_req.call_count, 7)
+                self.close.assert_called_with(42)
+
+    def test_wda_discovery_timeout(self):
+        self.rt.lookup.return_value = None
+        with mock.patch.object(MODEM.time, "monotonic", side_effect=[0, 46]):
+            self.assertFalse(MODEM.prepare_qmap(self.rt))
+        self.rt.open_sock.assert_not_called()
+
+
 class AuditTests(unittest.TestCase):
     def test_evdev_discard_retry_and_wake(self):
         guard = mock.Mock()
