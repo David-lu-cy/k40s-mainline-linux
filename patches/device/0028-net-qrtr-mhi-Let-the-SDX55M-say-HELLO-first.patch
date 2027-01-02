@@ -1,0 +1,85 @@
+From f2d646b9cf3be66f89284a79b067b431896cfcc8 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:11 +0500
+Subject: [PATCH] net: qrtr: mhi: Let the SDX55M say HELLO first
+
+The core sends HELLO as soon as an endpoint is registered. After that the
+external SDX55M modem of the Xiaomi POCO F4 only sometimes publishes all of
+its services. Most of the time the device management service is missing,
+and the modem can not be brought online. Out of ten boots in a row four
+worked, exactly those where the early HELLO could not be delivered and the
+modem spoke first.
+
+Let an endpoint ask the core to wait for the HELLO of the remote and only
+answer it, and do that for this modem.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ net/qrtr/af_qrtr.c | 10 +++++++++-
+ net/qrtr/mhi.c     |  4 ++++
+ net/qrtr/qrtr.h    |  2 ++
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index 45cb8e8c36ca24..52ad7dfe3a6f4d 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -546,6 +546,13 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 	if (cb->type == QRTR_TYPE_HELLO) {
+ 		/* Pairs with smp_load_acquire() in qrtr_hello_work() */
+ 		smp_store_release(&node->hello_rcvd, true);
++
++		/* The work answers and hands the HELLO to the name service */
++		if (ep->wait_for_hello) {
++			schedule_delayed_work(&node->say_hello, 0);
++			kfree_skb(skb);
++			return 0;
++		}
+ 	}
+ 
+ 	if (cb->type == QRTR_TYPE_RESUME_TX) {
+@@ -712,7 +719,8 @@ int qrtr_endpoint_register(struct qrtr_endpoint *ep, unsigned int nid)
+ 	ep->node = node;
+ 
+ 	/* Initiate HELLO handshake from the core layer */
+-	schedule_delayed_work(&node->say_hello, 0);
++	if (!ep->wait_for_hello)
++		schedule_delayed_work(&node->say_hello, 0);
+ 
+ 	return 0;
+ }
+diff --git a/net/qrtr/mhi.c b/net/qrtr/mhi.c
+index 1040c3c8cfd688..2fa30abec7abff 100644
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -119,6 +119,10 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
+ 	qdev->mhi_dev = mhi_dev;
+ 	qdev->dev = &mhi_dev->dev;
+ 	qdev->ep.xmit = qcom_mhi_qrtr_send;
++	/* Most services of this modem do not start if the host speaks first */
++	qdev->ep.wait_for_hello = mhi_dev->mhi_cntrl->name &&
++				  !strcmp(mhi_dev->mhi_cntrl->name,
++					  "qcom-sdx55m-flashless");
+ 
+ 	dev_set_drvdata(&mhi_dev->dev, qdev);
+ 
+diff --git a/net/qrtr/qrtr.h b/net/qrtr/qrtr.h
+index de2de69a619936..99293a02a594f3 100644
+--- a/net/qrtr/qrtr.h
++++ b/net/qrtr/qrtr.h
+@@ -12,6 +12,7 @@ struct sk_buff;
+ /**
+  * struct qrtr_endpoint - endpoint handle
+  * @xmit: Callback for outgoing packets
++ * @wait_for_hello: Do not send HELLO before the remote does
+  *
+  * The socket buffer passed to the xmit function becomes owned by the endpoint
+  * driver.  As such, when the driver is done with the buffer, it should
+@@ -19,6 +20,7 @@ struct sk_buff;
+  */
+ struct qrtr_endpoint {
+ 	int (*xmit)(struct qrtr_endpoint *ep, struct sk_buff *skb);
++	bool wait_for_hello;
+ 	/* private: not for endpoint use */
+ 	struct qrtr_node *node;
+ };

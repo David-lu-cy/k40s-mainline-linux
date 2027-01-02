@@ -15,14 +15,18 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import http.client
 import json
 import os
+import re
 import select
 import socket
 import struct
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -47,6 +51,7 @@ QMI_IND = 0x04
 SVC_WDS = 1
 SVC_NAS = 3
 SVC_WMS = 5
+SVC_WDA = 26
 SVC_IMSD = 770
 
 IMSD_START_CONNECTION = 0x0020
@@ -455,6 +460,46 @@ class QrtrRuntime:
         return None
 
 
+def prepare_qmap(rt: QrtrRuntime) -> bool:
+    """Negotiate PCIe framing before *any* WDS bearer, including IMS."""
+    endpoint = struct.pack("<II", EP_TYPE_PCIE, EP_IFACE)
+    # Match sdx55-qmi connect: raw IP in both directions, 32 datagrams / 31 KiB DL.
+    raw_ip, qmap = struct.pack("<I", 2), struct.pack("<I", 5)
+    request = (pack_tlv(0x11, raw_ip) + pack_tlv(0x12, qmap) + pack_tlv(0x13, qmap)
+               + pack_tlv(0x15, struct.pack("<I", 32)) + pack_tlv(0x16, struct.pack("<I", 31744))
+               + pack_tlv(0x17, endpoint))
+    # sdx55-boot is Type=simple. Its QRTR services may still be registering.
+    deadline = time.monotonic() + 45
+    while not (target := rt.lookup(SVC_WDA, timeout=2.0)):
+        if time.monotonic() >= deadline:
+            log("WARNING: WDA service unavailable, QMAP unverified")
+            return False
+        time.sleep(1)
+
+    fd = rt.open_sock()
+    if fd < 0:
+        log("WARNING: cannot open WDA socket, QMAP unverified")
+        return False
+    try:
+        # An active bearer can pin raw IP even when SET reports success.
+        # Read the actual endpoint format on startup and after each attempt.
+        for attempt in range(4):
+            if attempt:
+                if attempt > 1:
+                    time.sleep(1)
+                rt.qmi_req(fd, target, 0x0020, request, timeout=2.0)
+            res = rt.qmi_req(fd, target, 0x0021, pack_tlv(0x10, endpoint), timeout=2.0)
+            if res and res[0] == 0:
+                fmt = res[2]
+                if fmt.get(0x11) == raw_ip and fmt.get(0x12) == fmt.get(0x13) == qmap:
+                    log(f"WDA PCIe {EP_IFACE}: raw-ip UL/DL QMAP verified")
+                    return True
+        log(f"WARNING: WDA PCIe {EP_IFACE} did not confirm UL/DL QMAP, check active bearers")
+        return False
+    finally:
+        os.close(fd)
+
+
 def run_cmd(args: list[str], timeout: float = 5.0) -> tuple[int, str]:
     try:
         p = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
@@ -556,6 +601,8 @@ def open_wds_bearer(
             addr = socket.inet_ntop(socket.AF_INET6, st[0x25][:16])
             pfx = st[0x25][16] or 64
             run_cmd(["ip", "link", "set", ifname, "mtu", str(eff_mtu), "up"])
+            # APN 重拨会换前缀，replace 只覆盖同地址，先清旧全球 IPv6 防无限叠加
+            run_cmd(["ip", "-6", "addr", "flush", "dev", ifname, "scope", "global"])
             run_cmd(["ip", "-6", "addr", "replace", f"{addr}/{pfx}", "dev", ifname])
             if set_default_route:
                 if len(st.get(0x26, b"")) >= 16:
@@ -644,13 +691,150 @@ def parse_nas_serving_tlvs(tlvs: dict[int, bytes]) -> dict:
     }
 
 
+def resolve_webhook_format(url: str, webhook_format: str = "auto") -> str:
+    fmt = webhook_format.strip().lower() or "auto"
+    if fmt != "auto":
+        return fmt
+    target = urllib.parse.urlsplit(url)
+    host = (target.hostname or "").lower()
+    path = target.path.lower()
+    if host == "api.telegram.org" and path.startswith("/bot"):
+        return "telegram"
+    if host == "api.day.app" or "/bark" in path:
+        return "bark"
+    if host == "qyapi.weixin.qq.com" and path == "/cgi-bin/webhook/send":
+        return "wecom"
+    if path.endswith("/message") and "token" in urllib.parse.parse_qs(target.query):
+        return "gotify"
+    return "generic"
+
+
+def validate_webhook_config(url: str, webhook_format: str = "auto", chat_id: str = "") -> str:
+    fmt = webhook_format.strip().lower() or "auto"
+    if fmt not in ("auto", "generic", "bark", "wecom", "telegram", "gotify"):
+        return "MUNCH_WEBHOOK_FORMAT must be auto, generic, bark, wecom, telegram or gotify"
+    if not url.strip():
+        return ""
+    try:
+        target = urllib.parse.urlsplit(url)
+        if target.scheme not in ("http", "https") or not target.hostname or target.port is not None and not 0 < target.port < 65536:
+            return "SMS_WEBHOOK_URL must be an HTTP(S) URL with a valid host and port"
+        query = urllib.parse.parse_qs(target.query)
+    except ValueError:
+        return "SMS_WEBHOOK_URL must be an HTTP(S) URL with a valid host and port"
+    resolved_fmt = resolve_webhook_format(url, fmt)
+    if resolved_fmt == "telegram":
+        if fmt == "auto" and (not target.path.startswith("/bot") or not target.path.endswith("/sendMessage")):
+            return "Telegram URL must use the /bot<token>/sendMessage endpoint"
+        if not query.get("chat_id", [chat_id.strip()])[0]:
+            return "Telegram requires MUNCH_WEBHOOK_CHAT_ID or a chat_id URL parameter"
+    if resolved_fmt == "wecom" and not query.get("key"):
+        return "Enterprise WeChat webhook URL requires a key parameter"
+    return ""
+
+
+def build_webhook_payload(url: str, entry: dict, webhook_format: str = "auto", chat_id: str = "") -> dict:
+    fmt = resolve_webhook_format(url, webhook_format)
+    title = f"K40S 5G 短信 ({entry['from']})"
+    if fmt == "bark":
+        return {"title": title, "body": entry["text"], "group": "K40S-SMS"}
+    if fmt == "gotify":
+        return {"title": title, "message": entry["text"], "priority": 8}
+    text = f"K40S 5G 短信\nFrom: {entry['from']}\nTime: {entry['time']}\n{entry['text']}"
+    if fmt == "wecom":
+        return {"msgtype": "text", "text": {"content": text}}
+    if fmt == "telegram":
+        payload = {"text": text}
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        recipient = query.get("chat_id", [chat_id.strip()])[0]
+        if recipient:
+            payload["chat_id"] = recipient
+        return payload
+    return entry
+
+
+def post_webhook(
+    url: str, entry: dict, webhook_format: str = "auto", chat_id: str = "",
+    *, opener=urllib.request.urlopen, sleep_fn=time.sleep,
+) -> bool:
+    """Send once plus at most three retries. Exceptions may contain credentials."""
+    try:
+        target = urllib.parse.urlsplit(url)
+        if target.scheme not in ("http", "https") or not target.hostname:
+            return False
+        payload = build_webhook_payload(url, entry, webhook_format, chat_id)
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        for attempt in range(4):
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with opener(req, timeout=5.0) as response:
+                    code = response.status
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                exc.close()
+            except (urllib.error.URLError, TimeoutError, ConnectionError, socket.gaierror,
+                    socket.herror, http.client.IncompleteRead):
+                # HTTPError is a URLError and must be classified by status first.
+                code = None
+
+            if code is not None:
+                if 200 <= code < 300:
+                    log("SMS webhook delivered")
+                    return True
+                if code != 429 and not 500 <= code < 600:
+                    break
+            if attempt < 3:
+                sleep_fn(2 ** attempt)
+    except Exception:
+        # Never let a URL, response body or SMS escape via a worker traceback.
+        log("SMS webhook request failed")
+        return False
+    log("SMS webhook delivery failed")
+    return False
+
+
+class DataStallDetector:
+    """Count consecutive sampling intervals without RX, starting with traffic."""
+
+    def __init__(self) -> None:
+        self.previous: tuple[float, int, int] | None = None
+        self.start = 0.0
+        self.intervals = self.sent = 0
+
+    def sample(self, now: float, tx: int, rx: int) -> bool:
+        prev = self.previous
+        self.previous = now, tx, rx
+        if not prev or now <= prev[0] or tx < prev[1] or rx != prev[2]:
+            self.intervals = self.sent = 0
+            return False
+        if not self.sent:
+            if tx == prev[1]:
+                return False
+            self.start = prev[0]
+        self.intervals += 1
+        self.sent += tx - prev[1]
+        return self.intervals >= 3 and now - self.start >= 90 and self.sent >= 12
+
+
+def no_sim(node: int) -> bool:
+    # A timeout or an unknown slot state is not evidence of an absent SIM.
+    rc, out = run_cmd(["qmicli", "-p", "-d", f"qrtr://{node}", "--uim-get-slot-status"], timeout=2)
+    slots = re.findall(r"card status:\s*'?(\w+)", out.lower())
+    return rc == 0 and bool(slots) and all(slot == "absent" for slot in slots)
+
+
 class ModemDaemon:
-    def __init__(self, apn: str, mtu: int, mux_id: int = 8, debug_pdu: bool = False, webhook_url: str = "") -> None:
+    def __init__(
+        self, apn: str, mtu: int, mux_id: int = 8, debug_pdu: bool = False,
+        webhook_url: str = "", webhook_format: str = "auto", webhook_chat_id: str = "",
+    ) -> None:
         self.configured_apn = apn
         self.mtu = clamp_mtu(mtu, fallback=1400)
         self.mux_id = mux_id
         self.debug_pdu = debug_pdu
         self.webhook_url = webhook_url.strip()
+        self.webhook_format = webhook_format
+        self.webhook_chat_id = webhook_chat_id
         self.rt = QrtrRuntime()
         self.imsd_fd = -1
         self.wms_fd = -1
@@ -668,7 +852,12 @@ class ModemDaemon:
         self.inbox: list[dict] = []
         self.concat_buf: dict[tuple[str, int, int], dict[int, str]] = {}
         self.last_poll = 0.0
-        self.last_status_ts = 0.0
+        self.last_status_ts = -STATUS_UPDATE_INTERVAL_SEC
+        self.next_sim_check = 0.0
+        self.sim_absent = False
+        self.stall = DataStallDetector()
+        self.next_sample = 0.0
+        self.registered = False
         self.last_v6_try = 0.0
         self.v6_backoff = 15.0
         self.last_wms_try = 0.0
@@ -734,18 +923,11 @@ class ModemDaemon:
     def _notify_webhook_async(self, entry: dict) -> None:
         if not self.webhook_url.startswith(("https://", "http://")):
             return
-        url = self.webhook_url
-        payload = json.dumps(entry, ensure_ascii=False).encode("utf-8")
-
-        def _post() -> None:
-            try:
-                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(req, timeout=5.0):
-                    pass
-            except Exception as e:
-                log(f"SMS webhook delivery error: {type(e).__name__}")
-
-        threading.Thread(target=_post, daemon=True).start()
+        threading.Thread(
+            target=post_webhook,
+            args=(self.webhook_url, entry, self.webhook_format, self.webhook_chat_id),
+            daemon=True,
+        ).start()
 
     def _record_sms(self, msg: dict, dedup_key: str) -> bool:
         if dedup_key in self.seen_keys:
@@ -939,7 +1121,7 @@ class ModemDaemon:
         if self.wms_fd >= 0:
             return
         now = time.monotonic()
-        if now - self.last_wms_try < 5.0:
+        if self.sim_absent or now - self.last_wms_try < 5.0:
             return
         self.last_wms_try = now
         target = self.rt.lookup(SVC_WMS, timeout=2.0)
@@ -1135,8 +1317,40 @@ class ModemDaemon:
         except OSError:
             pass
 
+    def _check_data_path(self, now: float) -> None:
+        if now < self.next_sample:
+            return
+        self.next_sample = now + 30
+        iface = self.v6_bearer["ifname"] if self.v6_bearer else "rmnet_data0"
+        stats = Path("/sys/class/net") / iface / "statistics"
+        try:
+            tx = int((stats / "tx_packets").read_text())
+            rx = int((stats / "rx_packets").read_text())
+        except (OSError, ValueError):
+            self.stall = DataStallDetector()
+            return
+        if not self.stall.sample(now, tx, rx):
+            return
+        log(f"WARNING: {iface} data stall (TX without RX for >=90s), redialing WDS")
+        self.stall = DataStallDetector()
+        if self.v6_bearer:
+            close_wds_bearer(self.rt, self.v6_bearer)
+            self.v6_bearer = None
+        # sdx55-qmi owns IPv4. Ask its loop to reconnect without restarting IMS/WMS.
+        rc, _ = run_cmd(["systemctl", "--no-block", "reload", "munch-modem.service"])
+        if rc:
+            log("IPv4 reconnect request failed")
+        self.last_v6_try = now - 15
+        self.v6_backoff = 15.0
+
     def _tick_network_and_ipv6(self) -> None:
         now = time.monotonic()
+        if self.sim_absent and now < self.next_sim_check:
+            return
+        if self.v6_bearer or self.registered:
+            self._check_data_path(now)
+        if now - self.last_status_ts < 2.0:
+            return
         need_status = (now - self.last_status_ts) >= STATUS_UPDATE_INTERVAL_SEC
         need_v6 = self.v6_bearer is None and (now - self.last_v6_try) >= self.v6_backoff
         if not need_status and not need_v6:
@@ -1144,6 +1358,16 @@ class ModemDaemon:
 
         nas_info = self._query_nas_status()
         self.last_status_ts = now
+        self.registered = bool(nas_info.get("registered"))
+        if self.registered:
+            self.sim_absent = False
+        elif now >= self.next_sim_check:
+            self.next_sim_check = now + 30.0
+            self.sim_absent = no_sim(self.nas_target[0] if self.nas_target else 3)
+            if self.sim_absent:
+                nas_info["summary"] = "未插 SIM 卡 (待机)"
+        if not self.registered and not self.v6_bearer:
+            self.stall = DataStallDetector()
         self._publish_status_json(nas_info)
 
         if nas_info.get("is_5gnr") and not self.smma_retriggered:
@@ -1171,6 +1395,7 @@ class ModemDaemon:
         self.v6_backoff = 15.0 if self.v6_bearer else min(120.0, self.v6_backoff * 2)
         if self.v6_bearer:
             self._publish_status_json(nas_info)
+            self._check_data_path(now)
 
     def _handle_wds_ind(self, bearer: dict, is_v6: bool, local_id: int = -1) -> None:
         rec = self.rt.recvfrom(bearer["fd"], 4096)
@@ -1193,6 +1418,7 @@ class ModemDaemon:
                 close_wds_bearer(self.rt, bearer)
                 if is_v6:
                     self.v6_bearer = None
+                    self.stall = DataStallDetector()
                 elif local_id in self.ims_conns:
                     self.ims_conns.pop(local_id, None)
                     ind_tlvs = encode_imsd_changed_ind(
@@ -1287,6 +1513,16 @@ def _self_test() -> None:
     nas_res = parse_nas_serving_tlvs(nas_t)
     assert nas_res["registered"] and nas_res["is_5gnr"] and nas_res["carrier"] == "中国联通" and nas_res["default_apn"] == "3gnet"
 
+    entry = {"from": "10010", "text": "测试", "time": "18:05"}
+    assert build_webhook_payload("https://api.day.app/key", entry)["body"] == "测试"
+    assert build_webhook_payload("https://example.invalid/message?token=x", entry)["priority"] == 8
+    assert build_webhook_payload("https://api.telegram.org/botx/sendMessage?chat_id=42", entry)["chat_id"] == "42"
+    wecom_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test"
+    assert build_webhook_payload(wecom_url, entry)["text"]["content"].endswith("测试")
+    assert validate_webhook_config(wecom_url) == ""
+    assert validate_webhook_config("https://api.telegram.org/botx/sendMessage")
+    assert validate_webhook_config("https://api.telegram.org/botx/sendMessage", chat_id="42") == ""
+    assert build_webhook_payload("https://example.invalid", entry) == entry
     print("munch-modem-daemon self-test: PASS")
 
 
@@ -1297,13 +1533,25 @@ def main() -> int:
     ap.add_argument("--mtu", type=int, default=int(cfg.get("MTU", "1400") or "1400"), help="Fallback MTU for rmnet links")
     ap.add_argument("--mux-id", type=int, default=int(cfg.get("MUX_ID", "8") or "8"), help="RMNET mux ID for dual-stack PDN")
     ap.add_argument("--debug-pdu", action="store_true", help="Enable raw PDU diagnostic log")
+    ap.add_argument("--prepare-qmap", action="store_true", help="Set and verify WDA framing before starting WDS")
     ap.add_argument("--self-test", action="store_true", help="Run protocol/PDU self-tests")
     args = ap.parse_args()
     if args.self_test:
         _self_test()
         return 0
+    if args.prepare_qmap:
+        return 0 if prepare_qmap(QrtrRuntime()) else 1
     webhook = os.environ.get("SMS_WEBHOOK_URL", "") or cfg.get("SMS_WEBHOOK_URL", "")
-    return ModemDaemon(args.apn, args.mtu, mux_id=args.mux_id, debug_pdu=args.debug_pdu, webhook_url=webhook).run()
+    webhook_format = os.getenv("MUNCH_WEBHOOK_FORMAT", cfg.get("MUNCH_WEBHOOK_FORMAT", "auto"))
+    webhook_chat_id = os.getenv("MUNCH_WEBHOOK_CHAT_ID", cfg.get("MUNCH_WEBHOOK_CHAT_ID", ""))
+    config_error = validate_webhook_config(webhook, webhook_format, webhook_chat_id)
+    if config_error:
+        log(f"SMS webhook disabled: {config_error}")
+        webhook = ""
+    return ModemDaemon(
+        args.apn, args.mtu, mux_id=args.mux_id, debug_pdu=args.debug_pdu, webhook_url=webhook,
+        webhook_format=webhook_format, webhook_chat_id=webhook_chat_id,
+    ).run()
 
 
 if __name__ == "__main__":

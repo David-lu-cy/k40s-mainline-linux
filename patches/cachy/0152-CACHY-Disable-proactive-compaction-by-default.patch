@@ -1,0 +1,30 @@
+From c45a012f892e3b58adcf740ee04eef2e1a110706 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 24 Oct 2020 22:17:49 -0700
+Subject: [PATCH] CACHY: Disable proactive compaction by default
+
+On-demand compaction works fine assuming that you don't have a need to
+spam the page allocator nonstop for large order page allocations.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+Signed-off-by: Eric Naim <dnaim@cachyos.org>
+---
+ mm/compaction.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/mm/compaction.c b/mm/compaction.c
+index f1b2060eb20168..7e0d60abb663e3 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -1933,7 +1933,11 @@ static int sysctl_compact_unevictable_allowed __read_mostly = CONFIG_COMPACT_UNE
+  * aggressively the kernel should compact memory in the
+  * background. It takes values in the range [0, 100].
+  */
++#ifdef CONFIG_CACHY
++static unsigned int __read_mostly sysctl_compaction_proactiveness;
++#else
+ static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
++#endif
+ static int sysctl_extfrag_threshold = 500;
+ static int __read_mostly sysctl_compact_memory;
+ 

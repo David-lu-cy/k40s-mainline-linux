@@ -9,7 +9,7 @@ MTU="1400"
 MUX_ID="8"
 SIM_SLOT="auto"
 FALLBACK_DNS=""
-PCIE_RUNTIME_PM="on"
+PCIE_RUNTIME_PM="auto"
 SMS_WEBHOOK_URL=""
 # shellcheck source=/dev/null
 [[ -f "$CONF" ]] && source "$CONF"
@@ -42,13 +42,13 @@ resolve_apn_for_plmn() {
     echo "$APN"
     return 0
   fi
-  if [[ "$net_line" =~ 460-0?(0|2|4|7|8) ]]; then
+  if [[ "$net_line" =~ 460-(00|02|04|07|08|0)([^0-9]|$) ]]; then
     echo "cmnet"
-  elif [[ "$net_line" =~ 460-0?(1|6|9) ]]; then
+  elif [[ "$net_line" =~ 460-(01|06|09|1|6|9)([^0-9]|$) ]]; then
     echo "3gnet"
-  elif [[ "$net_line" =~ 460-0?(3|5)|460-11 ]]; then
+  elif [[ "$net_line" =~ 460-(03|05|11|3|5)([^0-9]|$) ]]; then
     echo "ctnet"
-  elif [[ "$net_line" =~ 460-15 ]]; then
+  elif [[ "$net_line" =~ 460-15([^0-9]|$) ]]; then
     echo "cbnet"
   else
     echo "3gnet"
@@ -58,7 +58,7 @@ resolve_apn_for_plmn() {
 ensure_primary_dds() {
   for _ in $(seq 1 5); do
     CUR_DDS="$(/usr/local/sbin/sdx55-qmi -t 2000 raw 42 0x004f 2>/dev/null || true)"
-    if echo "$CUR_DDS" | grep -q "10:01000000"; then
+    if grep -q "10:01000000" <<< "$CUR_DDS"; then
       return 0
     fi
     echo "[modem] Switching Dual-SIM Default Data Subscription -> Primary (1)"
@@ -92,12 +92,12 @@ setup_sim_and_net() {
     SLOT_OUT=""
     for _ in $(seq 1 6); do
       SLOT_OUT="$(qmicli -p -d "$QRTR_URI" --uim-get-slot-status 2>/dev/null || true)"
-      if echo "$SLOT_OUT" | grep -qi "Card status: *'present'"; then
+      if grep -qiE "Card status:[[:space:]]*'?present'?" <<< "$SLOT_OUT"; then
         break
       fi
       sleep 2
     done
-    if [[ -n "$SLOT_OUT" ]] && ! echo "$SLOT_OUT" | grep -qi "Card status: *'present'"; then
+    if [[ -n "$SLOT_OUT" ]] && ! grep -qiE "Card status:[[:space:]]*'?present'?" <<< "$SLOT_OUT"; then
       echo "[modem] No SIM card detected in any physical slot; entering idle standby (exit 2)."
       write_status "false" "未插 SIM 卡 (待机)"
       set_pcie_pm "$PCIE_RUNTIME_PM"
@@ -105,14 +105,14 @@ setup_sim_and_net() {
     fi
 
     SLOT2_ACTIVE=0
-    if echo "$SLOT_OUT" | grep -A6 "Physical slot 2:" | grep -qi "Slot status: *'active'" && \
-       echo "$SLOT_OUT" | grep -A6 "Physical slot 2:" | grep -qi "Logical slot: *'1'"; then
+    if grep -qiE "Slot status:[[:space:]]*'?active'?" < <(grep -A6 "Physical slot 2:" <<< "$SLOT_OUT") && \
+       grep -qiE "Logical slot:[[:space:]]*'?1'?" < <(grep -A6 "Physical slot 2:" <<< "$SLOT_OUT"); then
       SLOT2_ACTIVE=1
     fi
     if [[ "$SLOT2_ACTIVE" == "0" ]]; then
       if [[ "$SIM_SLOT" == "2" ]] || { [[ "$SIM_SLOT" == "auto" ]] && \
-         echo "$SLOT_OUT" | grep -A5 "Physical slot 1:" | grep -qi "absent" && \
-         echo "$SLOT_OUT" | grep -A5 "Physical slot 2:" | grep -qi "present"; }; then
+         grep -qi "absent" < <(grep -A5 "Physical slot 1:" <<< "$SLOT_OUT") && \
+         grep -qi "present" < <(grep -A5 "Physical slot 2:" <<< "$SLOT_OUT"); }; then
         echo "[modem] Switching Logical Slot 1 -> Physical Slot 2..."
         qmicli -p -d "$QRTR_URI" --uim-switch-slot=2 >/dev/null 2>&1 || true
         sleep 3
@@ -121,8 +121,8 @@ setup_sim_and_net() {
 
     for _ in $(seq 1 8); do
       CARD_ST="$(qmicli -p -d "$QRTR_URI" --uim-get-card-status 2>/dev/null || true)"
-      echo "$CARD_ST" | grep -q "Application state: *'ready'" && break
-      if echo "$CARD_ST" | grep -q "Primary GW: *session doesn't exist"; then
+      grep -qiE "Application state:[[:space:]]*'?ready'?" <<< "$CARD_ST" && break
+      if grep -q "Primary GW: *session doesn't exist" <<< "$CARD_ST"; then
         AID="$(echo "$CARD_ST" | awk '/Application ID:/{getline; gsub(/[[:space:]]/,""); print; exit}')"
         if [[ -n "$AID" ]]; then
           echo "[modem] Activating Primary GW USIM provisioning session (AID=$AID)..."
@@ -198,8 +198,14 @@ run_bearer_loop() {
     NET_ST="$(/usr/local/sbin/sdx55-qmi -t 2000 network 2>/dev/null || true)"
     RESOLVED_APN="$(resolve_apn_for_plmn "$NET_ST")"
   fi
+  local bearer_pid=""
+  trap 'if [[ -n "$bearer_pid" ]]; then kill -TERM "$bearer_pid" 2>/dev/null || true; fi' USR1
   while true; do
-    /usr/local/sbin/sdx55-qmi -t 10000 connect -a "$RESOLVED_APN" -e 4 -m "$MUX_ID" -H "/usr/local/sbin/munch-modem-ctl.sh on-connect" || true
+    /usr/local/sbin/sdx55-qmi -t 10000 connect -a "$RESOLVED_APN" -e 4 -m "$MUX_ID" -H "/usr/local/sbin/munch-modem-ctl.sh on-connect" &
+    bearer_pid=$!
+    # A reload interrupts wait before the signalled client has finished.
+    wait "$bearer_pid" || wait "$bearer_pid" 2>/dev/null || true
+    bearer_pid=""
     echo "[modem] Data session ended; retrying in 5s..."
     sleep 5
     ensure_primary_dds
@@ -218,6 +224,7 @@ case "$ACTION" in
     ;;
 
   prepare)
+    rm -rf "$RUN_DIR/efs"
     mkdir -p "$RUN_DIR/efs" "$MODEM_MNT" /var/lib/munch-modem /var/lib/tqftpserv \
       /usr/lib/firmware/qcom/sdx55m /usr/lib/firmware/qcom/sm8250/xiaomi/munch
     chmod 0755 "$RUN_DIR"
@@ -323,6 +330,7 @@ case "$ACTION" in
     ;;
 
   start)
+    trap '' USR1
     setup_sim_and_net
     run_bearer_loop
     ;;

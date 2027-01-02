@@ -1,0 +1,407 @@
+From 84c3f1e76363f7f20ae02d375b46ef567d8c2651 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:09 +0500
+Subject: [PATCH] ASoC: qcom: qdsp6: Add custom topologies and module
+ parameters for ports
+
+A port of the DSP can run modules of the firmware on its samples. A
+topology describes which ones. Add functions to define custom topologies,
+to choose one for a port, to set the parameters of its modules and to
+connect the measurements on a capture port to the playback port that needs
+them.
+
+Modules have an instance ID, which needs the third version of the command
+to set parameters.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ sound/soc/qcom/qdsp6/q6afe.c  | 161 ++++++++++++++++++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6afe.h  |  13 +++
+ sound/soc/qcom/qdsp6/q6core.c |  86 ++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6core.h |   1 +
+ 4 files changed, 261 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 5759482b51864a..0f047988e36f8b 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -28,11 +28,17 @@
+ #define AFE_PORT_CMD_DEVICE_START	0x000100E5
+ #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
+ #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
++#define AFE_PORT_CMD_SET_PARAM_V3	0x000100FA
+ #define AFE_SVC_CMD_SET_PARAM		0x000100f3
+ #define AFE_PORT_CMDRSP_GET_PARAM_V2	0x00010106
+ #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
+ #define AFE_MODULE_AUDIO_DEV_INTERFACE	0x0001020C
+ #define AFE_MODULE_TDM			0x0001028A
++#define AFE_MODULE_FEEDBACK		0x00010257
++
++#define AFE_PARAM_ID_FEEDBACK_PATH_CFG	0x0001022C
++#define AFE_PARAM_ID_SET_TOPOLOGY	0x0001025A
++#define AFE_PARAM_ID_DEREGISTER_TOPOLOGY 0x000102E8
+ 
+ #define AFE_PARAM_ID_CDC_SLIMBUS_SLAVE_CFG 0x00010235
+ #define AFE_PARAM_ID_USB_AUDIO_DEV_PARAMS    0x000102A5
+@@ -432,6 +438,27 @@ struct afe_port_cmd_set_param_v2 {
+ 	u32 mem_map_handle;
+ } __packed;
+ 
++struct afe_port_cmd_set_param_v3 {
++	u16 port_id;
++	u16 reserved;
++	u32 payload_address_lsw;
++	u32 payload_address_msw;
++	u32 mem_map_handle;
++	u32 payload_size;
++} __packed;
++
++struct afe_param_id_set_topology {
++	u32 minor_version;
++	u32 topology_id;
++} __packed;
++
++struct afe_param_id_feedback_path_cfg {
++	u32 minor_version;
++	s32 dst_port_id;
++	s32 num_channels;
++	s32 chan_info[4];
++} __packed;
++
+ struct afe_param_id_hdmi_multi_chan_audio_cfg {
+ 	u32 hdmi_cfg_minor_version;
+ 	u16 datatype;
+@@ -658,6 +685,7 @@ struct q6afe_port {
+ 	struct q6afe *afe;
+ 	struct kref refcount;
+ 	struct list_head node;
++	u32 next_topology;
+ };
+ 
+ struct afe_cmd_remote_lpass_core_hw_vote_request {
+@@ -1025,6 +1053,7 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 		}
+ 		switch (res->opcode) {
+ 		case AFE_PORT_CMD_SET_PARAM_V2:
++		case AFE_PORT_CMD_SET_PARAM_V3:
+ 		case AFE_PORT_CMD_DEVICE_STOP:
+ 		case AFE_PORT_CMD_DEVICE_START:
+ 		case AFE_SVC_CMD_SET_PARAM:
+@@ -1218,6 +1247,136 @@ static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
+ 	return ret;
+ }
+ 
++/**
++ * q6afe_port_set_params() - Set parameters of the modules on an afe port.
++ *
++ * @port: Instance of afe port
++ * @params: one or more parameters, each a struct q6afe_param followed by its
++ *	    data, padded to four bytes
++ * @size: size of all of them
++ *
++ * The DSP keeps parameters of modules that do not exist yet for the next start
++ * of the port.
++ *
++ * Return: zero on success and error code on failure
++ */
++int q6afe_port_set_params(struct q6afe_port *port, const void *params,
++			  size_t size)
++{
++	struct afe_port_cmd_set_param_v3 *param;
++	struct q6afe *afe = port->afe;
++	struct apr_pkt *pkt;
++	int ret, pkt_size = APR_HDR_SIZE + sizeof(*param) + size;
++
++	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++
++	pkt = p;
++	param = p + APR_HDR_SIZE;
++	memcpy(p + APR_HDR_SIZE + sizeof(*param), params, size);
++
++	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
++					   APR_HDR_LEN(APR_HDR_SIZE),
++					   APR_PKT_VER);
++	pkt->hdr.pkt_size = pkt_size;
++	pkt->hdr.token = port->token;
++	pkt->hdr.opcode = AFE_PORT_CMD_SET_PARAM_V3;
++
++	param->port_id = port->id;
++	param->payload_size = size;
++
++	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_SET_PARAM_V3);
++	if (ret)
++		dev_err(afe->dev, "failed to set parameters of port 0x%x: %d\n",
++			port->id, ret);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(q6afe_port_set_params);
++
++static int q6afe_port_set_one_param(struct q6afe_port *port, u32 module_id,
++				    u32 param_id, const void *data, size_t size)
++{
++	struct q6afe_param *param;
++
++	void *p __free(kfree) = kzalloc(sizeof(*param) + size, GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++
++	param = p;
++	param->module_id = cpu_to_le32(module_id);
++	param->param_id = cpu_to_le32(param_id);
++	param->param_size = cpu_to_le32(size);
++	if (size)
++		memcpy(p + sizeof(*param), data, size);
++
++	return q6afe_port_set_params(port, p, sizeof(*param) + size);
++}
++
++/**
++ * q6afe_port_set_topology() - Choose the modules a port runs from its next start.
++ *
++ * @port: Instance of afe port, stopped
++ * @topology_id: id of the topology
++ *
++ * The topology lasts for one start: set it and its parameters again before the
++ * next one.
++ *
++ * Return: zero on success and error code on failure
++ */
++int q6afe_port_set_topology(struct q6afe_port *port, u32 topology_id)
++{
++	struct afe_param_id_set_topology topology = {
++		.minor_version = 1,
++		.topology_id = topology_id,
++	};
++	int ret;
++
++	/* The DSP refuses a second topology for the same start */
++	if (port->next_topology == topology_id)
++		return 0;
++
++	ret = q6afe_port_set_one_param(port, AFE_MODULE_AUDIO_DEV_INTERFACE,
++				       AFE_PARAM_ID_DEREGISTER_TOPOLOGY, NULL, 0);
++	if (ret)
++		return ret;
++
++	ret = q6afe_port_set_one_param(port, AFE_MODULE_AUDIO_DEV_INTERFACE,
++				       AFE_PARAM_ID_SET_TOPOLOGY, &topology,
++				       sizeof(topology));
++	if (ret)
++		return ret;
++
++	port->next_topology = topology_id;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(q6afe_port_set_topology);
++
++/**
++ * q6afe_port_set_feedback() - Let a playback port see what its speakers do.
++ *
++ * @tx: capture port with the measurements of two speakers, stopped
++ * @rx: playback port that uses them
++ *
++ * Return: zero on success and error code on failure
++ */
++int q6afe_port_set_feedback(struct q6afe_port *tx, struct q6afe_port *rx)
++{
++	struct afe_param_id_feedback_path_cfg cfg = {
++		.minor_version = 1,
++		.dst_port_id = rx->id,
++		.num_channels = 2,
++		.chan_info = { 1, 2 },
++	};
++
++	return q6afe_port_set_one_param(tx, AFE_MODULE_FEEDBACK,
++					AFE_PARAM_ID_FEEDBACK_PATH_CFG, &cfg,
++					sizeof(cfg));
++}
++EXPORT_SYMBOL_GPL(q6afe_port_set_feedback);
++
+ static int q6afe_port_set_lpass_clock(struct q6afe_port *port,
+ 				 struct afe_clk_cfg *cfg)
+ {
+@@ -1764,6 +1923,8 @@ int q6afe_port_start(struct q6afe_port *port)
+ 	if (ret)
+ 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
+ 			port_id, ret);
++	else
++		port->next_topology = 0;
+ 
+ 	return ret;
+ }
+diff --git a/sound/soc/qcom/qdsp6/q6afe.h b/sound/soc/qcom/qdsp6/q6afe.h
+index 0b8c3ec1315caf..387bdd4a2d8e33 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.h
++++ b/sound/soc/qcom/qdsp6/q6afe.h
+@@ -244,12 +244,25 @@ struct q6afe_port_config {
+ 	struct q6afe_usb_cfg usb_audio;
+ };
+ 
++/* Parameter of a module on a port, followed by its data */
++struct q6afe_param {
++	__le32 module_id;
++	__le16 instance_id;
++	__le16 reserved;
++	__le32 param_id;
++	__le32 param_size;
++};
++
+ struct q6afe_port;
+ 
+ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
+ int q6afe_port_start(struct q6afe_port *port);
+ int q6afe_port_stop(struct q6afe_port *port);
+ void q6afe_port_put(struct q6afe_port *port);
++int q6afe_port_set_params(struct q6afe_port *port, const void *params,
++			  size_t size);
++int q6afe_port_set_topology(struct q6afe_port *port, u32 topology_id);
++int q6afe_port_set_feedback(struct q6afe_port *tx, struct q6afe_port *rx);
+ int q6afe_get_port_id(int index);
+ void q6afe_usb_port_prepare(struct q6afe_port *port,
+ 			    struct q6afe_usb_cfg *cfg);
+diff --git a/sound/soc/qcom/qdsp6/q6core.c b/sound/soc/qcom/qdsp6/q6core.c
+index 48825756a7abb5..d457d1cccddd19 100644
+--- a/sound/soc/qcom/qdsp6/q6core.c
++++ b/sound/soc/qcom/qdsp6/q6core.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2011-2017, The Linux Foundation. All rights reserved.
+ // Copyright (c) 2018, Linaro Limited
+ 
++#include <linux/cleanup.h>
+ #include <linux/slab.h>
+ #include <linux/wait.h>
+ #include <linux/kernel.h>
+@@ -22,6 +23,9 @@
+ #define AVCS_GET_VERSIONS_RSP   0x00012906
+ #define AVCS_CMD_GET_FWK_VERSION	0x001292c
+ #define AVCS_CMDRSP_GET_FWK_VERSION	0x001292d
++#define AVCS_CMD_REGISTER_TOPOLOGIES	0x00012923
++#define AVCS_CMD_DEREGISTER_TOPOLOGIES	0x0001292a
++#define AVCS_MODE_DEREGISTER_ALL_CUSTOM_TOPOLOGIES	2
+ 
+ struct avcs_svc_info {
+ 	uint32_t service_id;
+@@ -50,12 +54,22 @@ struct avcs_cmdrsp_get_fwk_version {
+ 	struct avcs_svc_api_info svc_api_info[];
+ } __packed;
+ 
++/* The data follows the command if there is no memory map handle */
++struct avcs_cmd_topologies {
++	u32 payload_addr_lsw;
++	u32 payload_addr_msw;
++	u32 mem_map_handle;
++	u32 payload_size;
++	u32 payload[];
++} __packed;
++
+ struct q6core {
+ 	struct apr_device *adev;
+ 	wait_queue_head_t wait;
+ 	uint32_t avcs_state;
+ 	struct mutex lock;
+ 	bool resp_received;
++	u32 topologies_status;
+ 	uint32_t num_services;
+ 	struct avcs_cmdrsp_get_fwk_version *fwk_version;
+ 	struct avcs_cmdrsp_get_version *svc_version;
+@@ -93,6 +107,11 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
+ 				core->get_state_supported = false;
+ 			core->resp_received = true;
+ 			break;
++		case AVCS_CMD_REGISTER_TOPOLOGIES:
++		case AVCS_CMD_DEREGISTER_TOPOLOGIES:
++			core->topologies_status = result->status;
++			core->resp_received = true;
++			break;
+ 		}
+ 		break;
+ 	}
+@@ -325,6 +344,73 @@ bool q6core_is_adsp_ready(void)
+ }
+ EXPORT_SYMBOL_GPL(q6core_is_adsp_ready);
+ 
++static int q6core_send_topologies(struct q6core *core, u32 opcode,
++				  u32 payload_size, const void *data,
++				  size_t size)
++{
++	struct avcs_cmd_topologies *cmd;
++	struct apr_pkt *pkt;
++	int pkt_size = APR_HDR_SIZE + sizeof(*cmd) + size;
++	int rc;
++
++	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++
++	pkt = p;
++	cmd = p + APR_HDR_SIZE;
++
++	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
++					   APR_HDR_LEN(APR_HDR_SIZE),
++					   APR_PKT_VER);
++	pkt->hdr.pkt_size = pkt_size;
++	pkt->hdr.opcode = opcode;
++	cmd->payload_size = payload_size;
++	memcpy(cmd->payload, data, size);
++
++	core->resp_received = false;
++	rc = apr_send_pkt(core->adev, pkt);
++	if (rc < 0)
++		return rc;
++
++	if (!wait_event_timeout(core->wait, core->resp_received,
++				msecs_to_jiffies(ADSP_STATE_READY_TIMEOUT_MS)))
++		return -ETIMEDOUT;
++
++	core->resp_received = false;
++
++	return core->topologies_status ? -EINVAL : 0;
++}
++
++/**
++ * q6core_set_custom_topologies() - Tell the DSP about custom topologies.
++ *
++ * @data: topology definitions, in the layout the DSP expects
++ * @size: size of the definitions, a multiple of four bytes
++ *
++ * The DSP accepts one set of definitions, which replaces the previous one. It
++ * is lost when the DSP restarts.
++ *
++ * Return: zero on success and error code on failure
++ */
++int q6core_set_custom_topologies(const void *data, size_t size)
++{
++	u32 mode = AVCS_MODE_DEREGISTER_ALL_CUSTOM_TOPOLOGIES;
++
++	if (!g_core)
++		return -EPROBE_DEFER;
++
++	guard(mutex)(&g_core->lock);
++
++	/* There may be nothing to remove */
++	q6core_send_topologies(g_core, AVCS_CMD_DEREGISTER_TOPOLOGIES, 0,
++			       &mode, sizeof(mode));
++
++	return q6core_send_topologies(g_core, AVCS_CMD_REGISTER_TOPOLOGIES,
++				      size, data, size);
++}
++EXPORT_SYMBOL_GPL(q6core_set_custom_topologies);
++
+ static int q6core_probe(struct apr_device *adev)
+ {
+ 	g_core = kzalloc_obj(*g_core);
+diff --git a/sound/soc/qcom/qdsp6/q6core.h b/sound/soc/qcom/qdsp6/q6core.h
+index 4105b1d730be88..2bdfffbcdec141 100644
+--- a/sound/soc/qcom/qdsp6/q6core.h
++++ b/sound/soc/qcom/qdsp6/q6core.h
+@@ -11,5 +11,6 @@ struct q6core_svc_api_info {
+ 
+ bool q6core_is_adsp_ready(void);
+ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo);
++int q6core_set_custom_topologies(const void *data, size_t size);
+ 
+ #endif /* __Q6CORE_H__ */

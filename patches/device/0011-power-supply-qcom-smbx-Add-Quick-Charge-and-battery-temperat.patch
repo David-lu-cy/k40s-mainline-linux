@@ -1,0 +1,619 @@
+From 158d1f6c7cf77aa674486235f13090f55be936d4 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:07 +0500
+Subject: [PATCH] power: supply: qcom_smbx: Add Quick Charge and battery
+ temperature limits
+
+With SMB5 the driver only charges from 5 V. If the device tree points to
+the fuel gauge, do the following:
+
+- Tell the USB controller through extcon when a USB host is connected. The
+  pull-up of the controller makes the charger detection report a floating
+  charger, and then the hardware never tries Quick Charge.
+
+- Raise a Quick Charge 2.0 or 3.0 adapter to at most 9 V, at 1.5 A.
+
+- Set the battery current and the float voltage from the battery
+  temperature, and stop charging below -10 or above 58 degrees C. The
+  limits are at or below the ones that Xiaomi uses in the POCO F4.
+
+- Ignore VBUS while it comes from the boost of the PMIC. The charger
+  detection would take the data lines away from the attached device.
+
+While the battery temperature is not known, the battery gets no more than
+1.5 A, and the input stays at 5 V.
+
+On the POCO F4 with its own adapter the input power goes up from about 7 W
+to 12.7 W, and the battery current from 1.3 A to 2.2 A.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/power/supply/Kconfig     |   1 +
+ drivers/power/supply/qcom_smbx.c | 459 ++++++++++++++++++++++++++++++-
+ 2 files changed, 458 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 517ae2503913c4..7b0fb2e46815a1 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1177,6 +1177,7 @@ config CHARGER_QCOM_SMB2
+ 	tristate "Qualcomm SMB2 and SMB5 charger driver"
+ 	depends on MFD_SPMI_PMIC
+ 	depends on IIO
++	depends on EXTCON
+ 	help
+ 	  Say Y here to enable the Qualcomm PMIC charger driver. This adds
+ 	  support for the SMB2 and SMB5 switch-mode battery chargers found
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index e3cf20718d0617..4e6820c20362f5 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -9,7 +9,9 @@
+  */
+ 
+ #include <linux/bits.h>
++#include <linux/delay.h>
+ #include <linux/devm-helpers.h>
++#include <linux/extcon-provider.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+@@ -114,6 +116,9 @@ enum smb_generation {
+ #define USBIN_LT_3P6V_RT_STS_BIT			BIT(1)
+ #define USBIN_COLLAPSE_RT_STS_BIT			BIT(0)
+ 
++#define SMB5_CMD_OTG					0x140
++#define SMB5_OTG_EN_BIT					BIT(0)
++
+ #define SMB2_OTG_CFG					0x153
+ #define OTG_RESERVED_MASK				GENMASK(7, 6)
+ #define DIS_OTG_ON_TLIM_BIT				BIT(5)
+@@ -207,6 +212,15 @@ enum smb_generation {
+ #define CMD_ICL_OVERRIDE				0x342
+ #define ICL_OVERRIDE_BIT				BIT(0)
+ 
++#define CMD_HVDCP_2					0x343
++#define FORCE_9V_BIT					BIT(4)
++#define FORCE_5V_BIT					BIT(3)
++#define SINGLE_INCREMENT_BIT				BIT(0)
++
++#define HVDCP_PULSE_COUNT_MAX				0x35B
++#define HVDCP_PULSE_COUNT_MAX_QC2_MASK			GENMASK(7, 6)
++#define HVDCP_PULSE_COUNT_MAX_QC2_9V			BIT(6)
++
+ #define USBIN_TYPE_C_CFG				0x358
+ #define APSD_START_ON_CC_BIT				BIT(7)
+ #define WAIT_FOR_APSD_BIT				BIT(6)
+@@ -369,6 +383,18 @@ enum smb_generation {
+ #define DCP_CURRENT_UA					1500000
+ #define CURRENT_MAX_UA					DCP_CURRENT_UA
+ 
++/* Quick Charge, up to 9 V */
++#define HVDCP_CURRENT_UA				1500000
++#define HVDCP_RAISE_CURRENT_UA				1000000
++#define HVDCP_STOP_UV					8800000
++#define HVDCP_MIN_UV					7500000
++#define HVDCP_OV_UV					10000000
++#define HVDCP3_MAX_PULSES				20
++
++/* Battery current without a battery temperature to go by */
++#define FCC_UNMONITORED_UA				1500000
++#define MONITOR_INTERVAL_MS				10000
++
+ /* PMI8998 registers represent current in increments of 1/40th of an amp. */
+ #define SMB2_CURRENT_STEP_UA				25000
+ /* clang-format on */
+@@ -403,6 +429,34 @@ struct smb_init_register {
+ 
+ struct smb_match_data;
+ 
++/* Charge limits by battery temperature, the last entry has no upper end */
++struct smb_temp_zone {
++	int max_decidegc;
++	unsigned int fcc_ua;
++	unsigned int fv_uv;	/* 0: the limit of the battery */
++};
++
++static const struct smb_temp_zone smb5_temp_zones[] = {
++	{ .max_decidegc = -101, .fcc_ua = 0 },
++	{ .max_decidegc = 0, .fcc_ua = 500000 },
++	{ .max_decidegc = 50, .fcc_ua = 1000000 },
++	{ .max_decidegc = 100, .fcc_ua = 1500000 },
++	{ .max_decidegc = 150, .fcc_ua = 2000000 },
++	{ .max_decidegc = 430, .fcc_ua = 3000000 },
++	{ .max_decidegc = 480, .fcc_ua = 2000000 },
++	{ .max_decidegc = 580, .fcc_ua = 1000000, .fv_uv = 4100000 },
++	{ .max_decidegc = INT_MAX, .fcc_ua = 0 },
++};
++
++#define SMB_TEMP_HYST_DECIDEGC				20
++
++enum smb_detect_state {
++	SMB_DETECT_START,	/* release the data lines, run APSD */
++	SMB_DETECT_RESULT,	/* APSD should be done */
++	SMB_DETECT_HVDCP,	/* a wall charger, is it Quick Charge? */
++	SMB_DETECT_DONE,	/* only watch the battery temperature */
++};
++
+ /**
+  * struct smb_chip - smb chip structure
+  * @dev:		Device reference for power_supply
+@@ -423,6 +477,17 @@ struct smb_match_data;
+  * @usb_in_i_chan:	USB_IN current measurement channel
+  * @usb_in_v_chan:	USB_IN voltage measurement channel
+  * @chg_psy:		Charger power supply instance
++ * @has_gauge:		Watch the battery temperature and use Quick Charge
++ * @gauge:		Fuel gauge power supply, NULL until it shows up
++ * @edev:		Tells the USB controller when a USB host is connected
++ * @detect_work:	Charger detection and battery temperature monitoring
++ * @detect_state:	Next step of @detect_work
++ * @detect_tries:	Attempts made in the current step
++ * @removed:		The charger was unplugged since the last run of @detect_work
++ * @usb_released:	The USB controller was told to release the data lines
++ * @temp_zone:		Index of the temperature zone in use, or negative
++ * @fcc_max_ua:		Battery charge current limit
++ * @fv_max_uv:		Battery float voltage, 0 if unknown
+  */
+ struct smb_chip {
+ 	struct device *dev;
+@@ -446,6 +511,18 @@ struct smb_chip {
+ 	struct iio_channel *usb_in_v_chan;
+ 
+ 	struct power_supply *chg_psy;
++
++	bool has_gauge;
++	struct power_supply *gauge;
++	struct extcon_dev *edev;
++	struct delayed_work detect_work;
++	enum smb_detect_state detect_state;
++	int detect_tries;
++	bool removed;
++	bool usb_released;
++	int temp_zone;
++	unsigned int fcc_max_ua;
++	unsigned int fv_max_uv;
+ };
+ 
+ struct smb_match_data {
+@@ -720,6 +797,323 @@ static void smb_status_change_work(struct work_struct *work)
+ 	power_supply_changed(chip->chg_psy);
+ }
+ 
++static const unsigned int smb_extcon_cables[] = {
++	EXTCON_USB,
++	EXTCON_USB_HOST,	/* never set, but consumers may ask for it */
++	EXTCON_NONE,
++};
++
++static bool smb_usb_present(struct smb_chip *chip)
++{
++	unsigned int stat;
++
++	/* VBUS may come from the boost for an attached device */
++	if (chip->has_gauge &&
++	    !regmap_read(chip->regmap, chip->base + SMB5_CMD_OTG, &stat) &&
++	    (stat & SMB5_OTG_EN_BIT))
++		return false;
++
++	return !regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat) &&
++	       (stat & USBIN_PLUGIN_RT_STS_BIT);
++}
++
++/* Use USBIN_CURRENT_LIMIT_CFG whatever charger the hardware detects */
++static int smb5_set_input_current(struct smb_chip *chip, unsigned int ua)
++{
++	int rc;
++
++	rc = smb_set_current_limit(chip, ua);
++	if (rc)
++		return rc;
++
++	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
++				USBIN_MODE_CHG_BIT, USBIN_MODE_CHG_BIT);
++	if (rc)
++		return rc;
++
++	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
++				ICL_OVERRIDE_AFTER_APSD_BIT,
++				ICL_OVERRIDE_AFTER_APSD_BIT);
++	if (rc)
++		return rc;
++
++	return regmap_write_bits(chip->regmap, chip->base + CMD_ICL_OVERRIDE,
++				 ICL_OVERRIDE_BIT, ICL_OVERRIDE_BIT);
++}
++
++static int smb5_set_charge_current(struct smb_chip *chip, unsigned int ua)
++{
++	return regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
++			    min(ua, chip->fcc_max_ua) /
++			    chip->match_data->fcc_step_ua);
++}
++
++static int smb5_temp_to_zone(int temp)
++{
++	int i = 0;
++
++	while (temp > smb5_temp_zones[i].max_decidegc)
++		i++;
++
++	return i;
++}
++
++/* Returns false if the battery temperature is not known */
++static bool smb5_update_temp_zone(struct smb_chip *chip)
++{
++	const struct smb_match_data *match_data = chip->match_data;
++	const struct smb_temp_zone *zone;
++	union power_supply_propval temp;
++	int new, rc;
++
++	if (!chip->gauge) {
++		struct power_supply *gauge;
++
++		gauge = power_supply_get_by_reference(dev_fwnode(chip->dev),
++						      "qcom,battery-gauge");
++		if (!IS_ERR_OR_NULL(gauge))
++			chip->gauge = gauge;
++	}
++
++	if (!chip->gauge ||
++	    power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_TEMP, &temp)) {
++		chip->temp_zone = -1;
++		smb5_set_charge_current(chip, FCC_UNMONITORED_UA);
++		return false;
++	}
++
++	new = smb5_temp_to_zone(temp.intval);
++	if (new == chip->temp_zone)
++		return true;
++
++	/* Only go to a higher current when well inside the new zone */
++	if (chip->temp_zone >= 0) {
++		unsigned int fcc = smb5_temp_zones[new].fcc_ua;
++		int lo = smb5_temp_to_zone(temp.intval - SMB_TEMP_HYST_DECIDEGC);
++		int hi = smb5_temp_to_zone(temp.intval + SMB_TEMP_HYST_DECIDEGC);
++
++		if (fcc > smb5_temp_zones[chip->temp_zone].fcc_ua &&
++		    (smb5_temp_zones[lo].fcc_ua < fcc ||
++		     smb5_temp_zones[hi].fcc_ua < fcc))
++			return true;
++	}
++
++	zone = &smb5_temp_zones[new];
++	dev_dbg(chip->dev, "battery at %d dC: charge with up to %u uA\n",
++		temp.intval, min(zone->fcc_ua, chip->fcc_max_ua));
++
++	rc = smb5_set_charge_current(chip, zone->fcc_ua);
++	if (!rc && chip->fv_max_uv) {
++		unsigned int fv = chip->fv_max_uv;
++
++		if (zone->fv_uv)
++			fv = min(fv, zone->fv_uv);
++		rc = regmap_write(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
++				  (fv - match_data->fv_min_uv) /
++				  match_data->fv_step_uv);
++	}
++	if (!rc)
++		rc = regmap_update_bits(chip->regmap,
++					chip->base + CHARGING_ENABLE_CMD,
++					CHARGING_ENABLE_CMD_BIT,
++					zone->fcc_ua ? CHARGING_ENABLE_CMD_BIT : 0);
++	if (rc) {
++		dev_err(chip->dev, "could not set the charge limits: %d\n", rc);
++		return false;
++	}
++
++	chip->temp_zone = new;
++	return true;
++}
++
++static int smb5_usbin_uv(struct smb_chip *chip)
++{
++	int rc, uv;
++
++	rc = iio_read_channel_processed(chip->usb_in_v_chan, &uv);
++	return rc < 0 ? rc : uv;
++}
++
++static void smb5_hvdcp_raise(struct smb_chip *chip, bool qc3)
++{
++	int i, uv;
++
++	smb5_set_input_current(chip, HVDCP_RAISE_CURRENT_UA);
++
++	if (qc3) {
++		/* 200 mV a pulse, starting from 5 V */
++		for (i = 0; i < HVDCP3_MAX_PULSES; i++) {
++			if (!smb_usb_present(chip))
++				return;
++			regmap_write_bits(chip->regmap, chip->base + CMD_HVDCP_2,
++					  SINGLE_INCREMENT_BIT,
++					  SINGLE_INCREMENT_BIT);
++			msleep(100);
++			uv = smb5_usbin_uv(chip);
++			if (uv < 0 || uv > HVDCP_STOP_UV)
++				break;
++		}
++	} else {
++		regmap_write_bits(chip->regmap, chip->base + CMD_HVDCP_2,
++				  FORCE_9V_BIT, FORCE_9V_BIT);
++	}
++
++	msleep(500);
++	if (!smb_usb_present(chip))
++		return;
++
++	uv = smb5_usbin_uv(chip);
++	if (uv < HVDCP_MIN_UV || uv > HVDCP_OV_UV) {
++		dev_warn(chip->dev, "Quick Charge gave %d uV, back to 5 V\n", uv);
++		regmap_write_bits(chip->regmap, chip->base + CMD_HVDCP_2,
++				  FORCE_5V_BIT, FORCE_5V_BIT);
++		msleep(500);
++		smb5_set_input_current(chip, DCP_CURRENT_UA);
++		return;
++	}
++
++	smb5_set_input_current(chip, HVDCP_CURRENT_UA);
++	dev_dbg(chip->dev, "Quick Charge %s, input at %d uV\n",
++		qc3 ? "3.0" : "2.0", uv);
++}
++
++static void smb5_detect_next(struct smb_chip *chip, enum smb_detect_state state,
++			     unsigned int delay_ms)
++{
++	if (state != chip->detect_state)
++		chip->detect_tries = 0;
++	chip->detect_state = state;
++	/* Does not replace the run that a plug event has queued */
++	queue_delayed_work(system_freezable_wq, &chip->detect_work,
++			   msecs_to_jiffies(delay_ms));
++}
++
++static void smb5_detect_work(struct work_struct *work)
++{
++	struct smb_chip *chip = container_of(work, struct smb_chip,
++					     detect_work.work);
++	unsigned int stat, result;
++	bool monitored;
++
++	if (xchg(&chip->removed, false) || !smb_usb_present(chip)) {
++		/* The data lines have to be free at the next plug event */
++		extcon_set_state_sync(chip->edev, EXTCON_USB, false);
++		smb5_set_input_current(chip, SDP_CURRENT_UA);
++		chip->detect_state = SMB_DETECT_START;
++		chip->detect_tries = 0;
++		chip->temp_zone = -1;
++		power_supply_changed(chip->chg_psy);
++		if (!smb_usb_present(chip))
++			return;
++	}
++
++	monitored = smb5_update_temp_zone(chip);
++
++	if (chip->detect_state == SMB_DETECT_DONE) {
++		smb5_detect_next(chip, SMB_DETECT_DONE, MONITOR_INTERVAL_MS);
++		return;
++	}
++
++	if (chip->detect_state == SMB_DETECT_START) {
++		/*
++		 * The pull-up of the USB controller makes APSD see a floating
++		 * charger. The controller starts with it and only listens to
++		 * changes, so there has to be one the first time.
++		 */
++		if (!chip->usb_released)
++			extcon_set_state_sync(chip->edev, EXTCON_USB, true);
++		chip->usb_released = true;
++		extcon_set_state_sync(chip->edev, EXTCON_USB, false);
++		msleep(50);
++		regmap_write_bits(chip->regmap, chip->base + CMD_APSD,
++				  APSD_RERUN_BIT, APSD_RERUN_BIT);
++		smb5_detect_next(chip, SMB_DETECT_RESULT, 1500);
++		return;
++	}
++
++	if (regmap_read(chip->regmap, chip->base + APSD_STATUS, &stat) ||
++	    regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &result)) {
++		smb5_detect_next(chip, SMB_DETECT_START, 1000);
++		return;
++	}
++
++	if (chip->detect_state == SMB_DETECT_RESULT) {
++		if (!(stat & APSD_DTC_STATUS_DONE_BIT) && chip->detect_tries++ < 5) {
++			smb5_detect_next(chip, SMB_DETECT_RESULT, 500);
++			return;
++		}
++
++		if (result & (SDP_CHARGER_BIT | CDP_CHARGER_BIT) ||
++		    !(result & APSD_RESULT_STATUS_MASK)) {
++			smb5_set_input_current(chip, result & CDP_CHARGER_BIT ?
++					       CDP_CURRENT_UA : SDP_CURRENT_UA);
++			extcon_set_state_sync(chip->edev, EXTCON_USB, true);
++			goto done;
++		}
++
++		smb5_set_input_current(chip, DCP_CURRENT_UA);
++		if (!(result & DCP_CHARGER_BIT))
++			goto done;
++		power_supply_changed(chip->chg_psy);
++		smb5_detect_next(chip, SMB_DETECT_HVDCP, 1000);
++		return;
++	}
++
++	/* Only ask for more voltage when the battery temperature is known */
++	if ((!(result & (QC_2P0_BIT | QC_3P0_BIT)) || !monitored) &&
++	    chip->detect_tries++ < 10) {
++		smb5_detect_next(chip, SMB_DETECT_HVDCP, 1000);
++		return;
++	}
++	if ((result & (QC_2P0_BIT | QC_3P0_BIT)) && monitored)
++		smb5_hvdcp_raise(chip, result & QC_3P0_BIT);
++done:
++	dev_dbg(chip->dev, "charger detected, status 0x%02x\n", result);
++	power_supply_changed(chip->chg_psy);
++	smb5_detect_next(chip, SMB_DETECT_DONE, 1000);
++}
++
++static void smb5_put_gauge(void *data)
++{
++	struct smb_chip *chip = data;
++
++	if (chip->gauge)
++		power_supply_put(chip->gauge);
++}
++
++static int smb5_init_detect(struct smb_chip *chip)
++{
++	int rc;
++
++	chip->temp_zone = -1;
++
++	chip->edev = devm_extcon_dev_allocate(chip->dev, smb_extcon_cables);
++	if (IS_ERR(chip->edev))
++		return PTR_ERR(chip->edev);
++
++	rc = devm_extcon_dev_register(chip->dev, chip->edev);
++	if (rc)
++		return rc;
++
++	rc = devm_add_action_or_reset(chip->dev, smb5_put_gauge, chip);
++	if (rc)
++		return rc;
++
++	rc = regmap_write(chip->regmap, chip->base + HVDCP_PULSE_COUNT_MAX,
++			  HVDCP_PULSE_COUNT_MAX_QC2_9V | HVDCP3_MAX_PULSES);
++	if (rc)
++		return rc;
++
++	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_OPTIONS_1_CFG,
++				HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_EN_BIT,
++				HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_EN_BIT);
++	if (rc)
++		return rc;
++
++	return devm_delayed_work_autocancel(chip->dev, &chip->detect_work,
++					    smb5_detect_work);
++}
++
+ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
+ 			     int *val)
+ {
+@@ -924,6 +1318,17 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
+ 
+ 	power_supply_changed(chip->chg_psy);
+ 
++	if (chip->has_gauge) {
++		/* This also fires while the detection works with a charger */
++		if (!smb_usb_present(chip))
++			WRITE_ONCE(chip->removed, true);
++		if (READ_ONCE(chip->removed) ||
++		    chip->detect_state == SMB_DETECT_START)
++			mod_delayed_work(system_freezable_wq, &chip->detect_work,
++					 msecs_to_jiffies(100));
++		return IRQ_HANDLED;
++	}
++
+ 	schedule_delayed_work(&chip->status_change_work,
+ 			      msecs_to_jiffies(1500));
+ 
+@@ -1014,6 +1419,9 @@ static int smb_power_supply_init(struct power_supply *psy)
+ 		}
+ 	}
+ 
++	if (program_float_voltage)
++		chip->fv_max_uv = float_voltage_uv;
++
+ 	if (chip->gen == SMB5) {
+ 		if (smb_batt_info_has_prop(batt_info,
+ 					   POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX))
+@@ -1030,6 +1438,12 @@ static int smb_power_supply_init(struct power_supply *psy)
+ 			goto out_put_batt_info;
+ 		}
+ 
++		/* Start low until the battery temperature is known */
++		chip->fcc_max_ua = fast_charge_current_ua;
++		if (chip->has_gauge)
++			fast_charge_current_ua = min(fast_charge_current_ua,
++						     FCC_UNMONITORED_UA);
++
+ 		fast_charge_current_sel = fast_charge_current_ua /
+ 			match_data->fcc_step_ua;
+ 		rc = regmap_update_bits(chip->regmap,
+@@ -1424,6 +1838,8 @@ static int smb_probe(struct platform_device *pdev)
+ 	chip->icl_step_ua = match_data->icl_step_ua;
+ 	chip->icl_status = match_data->icl_status;
+ 	chip->usbin_current_scale = match_data->usbin_current_scale;
++	chip->has_gauge = chip->gen == SMB5 &&
++			  device_property_present(chip->dev, "qcom,battery-gauge");
+ 
+ 	dev_info(chip->dev, "Generation %s\n", chip->gen == SMB2 ? "SMB2" : "SMB5");
+ 	if (chip->gen == SMB5) {
+@@ -1493,6 +1909,13 @@ static int smb_probe(struct platform_device *pdev)
+ 		return dev_err_probe(chip->dev, rc,
+ 				     "Failed to init status change work\n");
+ 
++	if (chip->has_gauge) {
++		rc = smb5_init_detect(chip);
++		if (rc)
++			return dev_err_probe(chip->dev, rc,
++					     "Failed to set up charger detection\n");
++	}
++
+ 	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
+ 	if (rc < 0)
+ 		return rc;
+@@ -1520,12 +1943,43 @@ static int smb_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, chip);
+ 
+-	/* Initialise charger state */
+-	schedule_delayed_work(&chip->status_change_work, 0);
++	/* Initialise charger state, after the USB controller has probed */
++	if (chip->has_gauge)
++		queue_delayed_work(system_freezable_wq, &chip->detect_work, 3 * HZ);
++	else
++		schedule_delayed_work(&chip->status_change_work, 0);
+ 
+ 	return 0;
+ }
+ 
++/* Nobody watches the battery temperature in system sleep */
++static int smb_suspend(struct device *dev)
++{
++	struct smb_chip *chip = dev_get_drvdata(dev);
++
++	if (chip->has_gauge) {
++		cancel_delayed_work_sync(&chip->detect_work);
++		if (chip->temp_zone < 0 ||
++		    smb5_temp_zones[chip->temp_zone].fcc_ua > FCC_UNMONITORED_UA)
++			smb5_set_charge_current(chip, FCC_UNMONITORED_UA);
++		chip->temp_zone = -1;
++	}
++
++	return 0;
++}
++
++static int smb_resume(struct device *dev)
++{
++	struct smb_chip *chip = dev_get_drvdata(dev);
++
++	if (chip->has_gauge)
++		queue_delayed_work(system_freezable_wq, &chip->detect_work, 0);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(smb_pm_ops, smb_suspend, smb_resume);
++
+ static const struct of_device_id smb_match_id_table[] = {
+ 	{ .compatible = "qcom,pmi8998-charger", .data = &pmi8998_match_data },
+ 	{ .compatible = "qcom,pm660-charger", .data = &pm660_match_data },
+@@ -1539,6 +1993,7 @@ static struct platform_driver qcom_spmi_smb = {
+ 	.driver = {
+ 		.name = "qcom-smbx-charger",
+ 		.of_match_table = smb_match_id_table,
++		.pm = pm_sleep_ptr(&smb_pm_ops),
+ 		},
+ };
+ 

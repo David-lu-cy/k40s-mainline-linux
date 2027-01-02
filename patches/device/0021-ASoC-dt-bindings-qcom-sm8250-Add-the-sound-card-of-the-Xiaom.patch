@@ -1,0 +1,25 @@
+From 6c1d31d5de041b7e21307518e0c6f5cd4924a445 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:09 +0500
+Subject: [PATCH] ASoC: dt-bindings: qcom,sm8250: Add the sound card of the
+ Xiaomi POCO F4
+
+Its speakers need another sample format than the other boards use.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ Documentation/devicetree/bindings/sound/qcom,sm8250.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+index dadefd41ae8be5..8105c355a4d7c2 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+@@ -60,6 +60,7 @@ properties:
+           - qcom,sm8450-sndcard
+           - qcom,x1e80100-sndcard
+           - thundercomm,qcs6490-rubikpi3-sndcard
++          - xiaomi,munch-sndcard
+ 
+   audio-routing:
+     $ref: /schemas/types.yaml#/definitions/non-unique-string-array

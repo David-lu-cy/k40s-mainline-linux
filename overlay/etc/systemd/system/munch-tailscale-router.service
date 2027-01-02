@@ -1,0 +1,17 @@
+[Unit]
+Description=Allow Tailscale clients to reach the K40S USB subnet
+After=nftables.service tailscaled.service
+PartOf=nftables.service
+ConditionPathExists=/usr/sbin/tailscaled
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/munch-install-tailscale.sh --apply-forwarding
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

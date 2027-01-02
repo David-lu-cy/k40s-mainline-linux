@@ -16,27 +16,38 @@ on:
   workflow_dispatch:
     inputs:
       ui_mode:
-        description: "系统形态 (dashboard-a=极简Wayland触控防烧屏仪表盘+服务器, headless-server=纯无头服务器)"
+        description: "系统形态 (dashboard-a=触控防烧屏仪表盘+无头Wayland远程桌面, remote-desktop=仅无头Wayland远程桌面, headless-server=纯无头服务器)"
         required: true
         default: "dashboard-a"
         type: choice
         options:
           - dashboard-a
+          - remote-desktop
           - headless-server
       build_rootfs:
         description: "是否同时构建全盘 userdata 根文件系统镜像"
         required: true
         default: true
         type: boolean
-      kernel_git_url:
-        description: "主线内核仓库 (默认 olzhas0986/linux)"
+      enable_docker:
+        description: "是否在 Rootfs 中预装官方 Docker CE 及 K40S 容器优化套件"
         required: false
-        default: "https://github.com/olzhas0986/linux.git"
+        default: true
+        type: boolean
+      kernel_tag:
+        description: "上游稳定版内核标签 (stable 仓库, 如 v7.4 / v7.4.1；改动时须同时改 kernel_sha)"
+        required: false
+        default: "v7.4"
         type: string
-      kernel_ref:
-        description: "主线内核固定 Commit SHA (默认已锁定 40 位 SHA)"
+      kernel_sha:
+        description: "该标签对应的 40 位 Commit SHA (强制校验)"
         required: false
-        default: "34ef473d9e33f7e44e675f58544547862d279390"
+        default: "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
+        type: string
+      kernel_patch_sets:
+        description: "应用的补丁组 (patches/ 下目录名, device 必选; 可选 cachy / mglru)"
+        required: false
+        default: "device cachy"
         type: string
 
 permissions:
@@ -60,9 +71,14 @@ jobs:
       - name: Run ShellCheck, Ruff, Unit Tests & Daemon Self-Tests
         run: |
           shellcheck scripts/*.sh overlay/usr/local/sbin/*.sh
-          ruff check --isolated --select E4,E7,E9,F,W,B scripts/*.py overlay/usr/local/bin/*.py overlay/usr/local/sbin/*.py overlay/usr/local/sbin/tqftpserv-v3 tests/*.py
+          ruff check --config ruff.toml . overlay/usr/local/bin/munch-desktop-ctl overlay/usr/local/sbin/tqftpserv-v3
           python3 -m unittest discover -s tests -v
+          python3 scripts/push_host_companion.py --self-test
+          python3 overlay/usr/local/sbin/munch-charge-guard.py --self-test
+          python3 overlay/usr/local/sbin/munch-control-helper.py --self-test
           python3 overlay/usr/local/bin/munch-dashboard.py --self-test
+          python3 overlay/usr/local/bin/munch-desktop-ctl --self-test
+          python3 overlay/usr/local/sbin/munch-docker-stats.py --self-test
           python3 overlay/usr/local/sbin/munch-modem-daemon.py --self-test
           python3 overlay/usr/local/sbin/tqftpserv-v3 --self-test
 
@@ -72,6 +88,8 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
+    env:
+      CCACHE_DIR: /home/runner/.ccache
     steps:
       - name: Free runner disk space
         run: |
@@ -90,23 +108,25 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu device-tree-compiler \
             grub-common grub-efi-arm64-bin mtools dosfstools ca-certificates
 
-      - name: Configure Linux 7.4 (munch_defconfig + BORE + BBR/fq + FTRACE + OTG/UDL)
+      - name: Configure Linux 7.4 (stable tag + patches/ + watchdog/CAKE/BTF + OTG/UDL)
         id: ksha
         env:
-          KERNEL_GIT_URL: ${{ inputs.kernel_git_url || 'https://github.com/olzhas0986/linux.git' }}
-          KERNEL_REF: ${{ inputs.kernel_ref || '34ef473d9e33f7e44e675f58544547862d279390' }}
+          KERNEL_TAG: ${{ inputs.kernel_tag || 'v7.4' }}
+          KERNEL_SHA: ${{ inputs.kernel_sha || '87b69755cfd30f028f8f8822a7f1ea88036f7d88' }}
+          KERNEL_PATCH_SETS: ${{ inputs.kernel_patch_sets || 'device cachy' }}
         run: |
           chmod +x scripts/*.sh
           ./scripts/resolve_kernel_source.sh build
-          echo "sha=$(git -C build/linux rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git -C build/linux rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
       - name: Restore deterministic ccache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ~/.ccache
-          key: munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh') }}-${{ steps.ksha.outputs.sha }}
+          path: /home/runner/.ccache
+          key: munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh', 'patches/**') }}-${{ steps.ksha.outputs.sha }}-${{ github.run_id }}
           restore-keys: |
-            munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh') }}-
+            munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh', 'patches/**') }}-${{ steps.ksha.outputs.sha }}-
+            munch-74-ccache-${{ hashFiles('scripts/resolve_kernel_source.sh', 'patches/**') }}-
             munch-74-ccache-
 
       - name: Compile Kernel Image, Modules, and K40S DTB
@@ -115,7 +135,9 @@ jobs:
           KBUILD_BUILD_USER: "munch"
           KBUILD_BUILD_HOST: "builder"
         run: |
+          mkdir -p "$CCACHE_DIR"
           ccache -M 4G
+          ccache -p
           ccache -z
           make -C build/linux -j"$(nproc)" \
             ARCH=arm64 \
@@ -180,6 +202,8 @@ jobs:
             binutils-aarch64-linux-gnu debootstrap debian-archive-keyring zstd
 
       - name: Compile pinned SDX55M modem tools & debootstrap base tree
+        env:
+          ENABLE_DOCKER: ${{ inputs.enable_docker == false && '0' || '1' }}
         run: |
           chmod +x scripts/*.sh
           ./scripts/build_modem_tools.sh build/modem-bins

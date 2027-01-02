@@ -1,0 +1,21 @@
+[Unit]
+Description=Redmi K40S Read-Only Docker Container Snapshot Exporter
+BindsTo=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+RuntimeDirectory=munch-docker
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 /usr/local/sbin/munch-docker-stats.py
+ExecStopPost=/bin/rm -f /run/munch-docker/containers.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=docker.service

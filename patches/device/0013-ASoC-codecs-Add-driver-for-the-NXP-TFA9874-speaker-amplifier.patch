@@ -1,0 +1,679 @@
+From 39b1e2bbe344c4074b9a7397fb121beea6ed9500 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 13:20:08 +0500
+Subject: [PATCH] ASoC: codecs: Add driver for the NXP TFA9874 speaker
+ amplifier
+
+Two of these boosted class-D amplifiers drive the speakers of the Xiaomi
+POCO F4 over a shared I2S bus.
+
+The power-up sequence, the settings for each revision of the chip and the
+format of the parameter container come from NXP's driver in Xiaomi's kernel
+sources. The container has the tuning for the board, among it the gain, the
+limits of the boost converter and the channel that each amplifier plays.
+
+The amplifier has no DSP. The speaker protection runs in the host and needs
+the resistance of the speaker, so provide the non-volatile memory through
+nvmem.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ sound/soc/codecs/Kconfig   |  13 +
+ sound/soc/codecs/Makefile  |   2 +
+ sound/soc/codecs/tfa9874.c | 596 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 611 insertions(+)
+ create mode 100644 sound/soc/codecs/tfa9874.c
+
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index ba59dabeeccde5..9dccd83617b918 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -284,6 +284,7 @@ config SND_SOC_ALL_CODECS
+ 	imply SND_SOC_TAS6424
+ 	imply SND_SOC_TAS675X
+ 	imply SND_SOC_TDA7419
++	imply SND_SOC_TFA9874
+ 	imply SND_SOC_TFA9879
+ 	imply SND_SOC_TFA989X
+ 	imply SND_SOC_TLV320ADC3XXX
+@@ -2321,6 +2322,18 @@ config SND_SOC_TDA7419
+ 	depends on I2C
+ 	select REGMAP_I2C
+ 
++config SND_SOC_TFA9874
++	tristate "NXP TFA9874 speaker amplifier"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Enable support for the NXP TFA9874 boosted class-D speaker amplifier,
++	  as found in the Xiaomi POCO F4. The tuning for the board is read from
++	  the parameter container of the vendor (tfa98xx.cnt).
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called snd-soc-tfa9874.
++
+ config SND_SOC_TFA9879
+ 	tristate "NXP Semiconductors TFA9879 amplifier"
+ 	depends on I2C
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 3826f9e4fce8a2..36a30ecf85265e 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -334,6 +334,7 @@ snd-soc-tas2781-comlib-i2c-y := tas2781-comlib-i2c.o
+ snd-soc-tas2781-fmwlib-y := tas2781-fmwlib.o
+ snd-soc-tas2781-i2c-y := tas2781-i2c.o
+ snd-soc-tas2783-sdw-y := tas2783-sdw.o
++snd-soc-tfa9874-y := tfa9874.o
+ snd-soc-tfa9879-y := tfa9879.o
+ snd-soc-tfa989x-y := tfa989x.o
+ snd-soc-tlv320adc3xxx-y := tlv320adc3xxx.o
+@@ -782,6 +783,7 @@ obj-$(CONFIG_SND_SOC_TAS6424)	+= snd-soc-tas6424.o
+ obj-$(CONFIG_SND_SOC_TAS675X)	+= snd-soc-tas675x.o
+ obj-$(CONFIG_SND_SOC_TDA7419)	+= snd-soc-tda7419.o
+ obj-$(CONFIG_SND_SOC_TAS2770) += snd-soc-tas2770.o
++obj-$(CONFIG_SND_SOC_TFA9874)	+= snd-soc-tfa9874.o
+ obj-$(CONFIG_SND_SOC_TFA9879)	+= snd-soc-tfa9879.o
+ obj-$(CONFIG_SND_SOC_TFA989X)	+= snd-soc-tfa989x.o
+ obj-$(CONFIG_SND_SOC_TLV320ADC3XXX)	+= snd-soc-tlv320adc3xxx.o
+diff --git a/sound/soc/codecs/tfa9874.c b/sound/soc/codecs/tfa9874.c
+new file mode 100644
+index 00000000000000..4dd296dafbd1ad
+--- /dev/null
++++ b/sound/soc/codecs/tfa9874.c
+@@ -0,0 +1,596 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * NXP TFA9874 boosted class-D speaker amplifier
++ *
++ * Register sequences and the container format follow NXP's tfa98xx
++ * driver (Copyright (C) 2014-2020 NXP Semiconductors), as shipped in the
++ * Xiaomi SM8250 kernel sources.
++ *
++ * The board tuning (boost, current sense, attenuation, slot assignment, ...)
++ * comes from the vendor parameter container: the register and bitfield items
++ * of the device entry matching the I2C address and of one profile are written
++ * on every power up.
++ */
++
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/nvmem-provider.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/unaligned.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++/*
++ * Bitfields are described the way NXP does: 0xAAPL, register AA,
++ * starting at bit P, L + 1 bits wide.
++ */
++#define TFA_BF_REG(bf)		((bf) >> 8)
++#define TFA_BF_POS(bf)		(((bf) >> 4) & 0xf)
++#define TFA_BF_LEN(bf)		(((bf) & 0xf) + 1)
++#define TFA_BF_MASK(bf)		GENMASK(TFA_BF_POS(bf) + TFA_BF_LEN(bf) - 1, \
++					TFA_BF_POS(bf))
++
++#define TFA9874_BF_PWDN		0x0000
++#define TFA9874_BF_I2CR		0x0010
++#define TFA9874_BF_AMPE		0x0030
++#define TFA9874_BF_MANSCONF	0x0120
++#define TFA9874_BF_MANAOOSC	0x0140
++#define TFA9874_BF_AUDFS	0x0203
++#define TFA9874_BF_FRACTDEL	0x0255
++#define TFA9874_BF_CLKS		0x1170
++#define TFA9874_BF_MANSTATE	0x1433
++#define TFA9874_BF_TDMNBCK	0x20c3
++#define TFA9874_BF_TDMSLLN	0x2144
++#define TFA9874_BF_TDMSSIZE	0x2224
++#define TFA9874_BF_MTPK		0xa107
++
++#define TFA9874_REG_REVISION	0x03
++#define TFA9874_REG_HIDE_KEY	0x0f
++#define TFA9874_REG_KEY1	0xa0
++#define TFA9874_REG_KEY1_SEED	0xfb
++#define TFA9874_HIDE_KEY_UNLOCK	0x5a6b
++
++#define TFA9874_REV_ID		0x74
++
++#define TFA9874_PROFILE		"stereo"
++
++/* Multiple time programmable memory, only ever read here */
++#define TFA9874_REG_MTP		0xf0
++#define TFA9874_MTP_WORDS	16
++
++/* Container, see tfa98xx_parameters.h in the vendor driver */
++#define TFA_CNT_HDR_LEN		46
++#define TFA_DSC_DEVICE		0
++#define TFA_DSC_PROFILE		1
++#define TFA_DSC_REGISTER	2
++#define TFA_DSC_STRING		3
++#define TFA_DSC_BITFIELD	16
++
++struct tfa9874 {
++	struct regmap *regmap;
++	struct device *dev;
++	struct regulator *vddd;
++	struct gpio_desc *reset;
++	const struct firmware *cnt;
++	unsigned int rate;
++	unsigned int width;
++	bool powered;
++};
++
++static int tfa9874_bf_write(struct tfa9874 *tfa, u16 bf, unsigned int val)
++{
++	return regmap_update_bits(tfa->regmap, TFA_BF_REG(bf), TFA_BF_MASK(bf),
++				  val << TFA_BF_POS(bf));
++}
++
++static int tfa9874_bf_read(struct tfa9874 *tfa, u16 bf, unsigned int *val)
++{
++	int ret;
++
++	ret = regmap_read(tfa->regmap, TFA_BF_REG(bf), val);
++	if (ret)
++		return ret;
++	*val = (*val & TFA_BF_MASK(bf)) >> TFA_BF_POS(bf);
++	return 0;
++}
++
++static const u8 *tfa_cnt_ptr(const struct firmware *fw, u32 dsc, u32 *type,
++			     size_t need)
++{
++	u32 off = dsc & 0xffffff;
++
++	*type = dsc >> 24;
++	if (off + need > fw->size)
++		return NULL;
++	return fw->data + off;
++}
++
++static const char *tfa_cnt_string(const struct firmware *fw, u32 dsc)
++{
++	const u8 *p;
++	u32 type;
++
++	p = tfa_cnt_ptr(fw, dsc, &type, 1);
++	if (!p || type != TFA_DSC_STRING ||
++	    !memchr(p, 0, fw->size - (p - fw->data)))
++		return NULL;
++	return (const char *)p;
++}
++
++/* The register and bitfield items come first in a list */
++static int tfa9874_cnt_write_items(struct tfa9874 *tfa, const u8 *list,
++				   unsigned int count)
++{
++	const struct firmware *fw = tfa->cnt;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		u32 dsc = get_unaligned_le32(list + 4 * i), type;
++		const u8 *p = tfa_cnt_ptr(fw, dsc, &type, 5);
++
++		if (!p)
++			return -EINVAL;
++
++		if (type == TFA_DSC_BITFIELD) {
++			u16 val = get_unaligned_le16(p);
++			u16 bf = get_unaligned_le16(p + 2);
++
++			ret = tfa9874_bf_write(tfa, bf, val);
++		} else if (type == TFA_DSC_REGISTER) {
++			u16 val = get_unaligned_le16(p + 1);
++			u16 mask = get_unaligned_le16(p + 3);
++
++			ret = regmap_update_bits(tfa->regmap, p[0], mask, val);
++		} else if (type == TFA_DSC_PROFILE) {
++			continue;
++		} else {
++			break;
++		}
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int tfa9874_cnt_apply(struct tfa9874 *tfa)
++{
++	const struct firmware *fw = tfa->cnt;
++	struct i2c_client *client = to_i2c_client(tfa->dev);
++	unsigned int ndev, i, j;
++	const u8 *d = fw->data;
++	int ret;
++
++	if (fw->size < TFA_CNT_HDR_LEN || memcmp(d, "PM", 2))
++		return -EINVAL;
++
++	ndev = get_unaligned_le16(d + 40);
++	if (TFA_CNT_HDR_LEN + 4 * ndev > fw->size)
++		return -EINVAL;
++
++	for (i = 0; i < ndev; i++) {
++		u32 dsc = get_unaligned_le32(d + TFA_CNT_HDR_LEN + 4 * i), type;
++		const u8 *dev = tfa_cnt_ptr(fw, dsc, &type, 12);
++		unsigned int len;
++
++		if (!dev || type != TFA_DSC_DEVICE)
++			return -EINVAL;
++		if (dev[2] != client->addr)
++			continue;
++
++		len = dev[0];
++		if (dev + 12 + 4 * len > fw->data + fw->size)
++			return -EINVAL;
++
++		ret = tfa9874_cnt_write_items(tfa, dev + 12, len);
++		if (ret)
++			return ret;
++
++		for (j = 0; j < len; j++) {
++			u32 pdsc = get_unaligned_le32(dev + 12 + 4 * j), ptype;
++			const u8 *prof = tfa_cnt_ptr(fw, pdsc, &ptype, 8);
++			const char *name;
++			unsigned int plen;
++
++			if (!prof || ptype != TFA_DSC_PROFILE)
++				continue;
++			name = tfa_cnt_string(fw, get_unaligned_le32(prof + 4));
++			if (!name || strcmp(name, TFA9874_PROFILE))
++				continue;
++
++			plen = prof[0] ? prof[0] - 1 : 0;
++			if (prof + 8 + 4 * plen > fw->data + fw->size)
++				return -EINVAL;
++			return tfa9874_cnt_write_items(tfa, prof + 8, plen);
++		}
++
++		dev_err(tfa->dev, "no profile '%s' in the container\n",
++			TFA9874_PROFILE);
++		return -ENOENT;
++	}
++
++	dev_err(tfa->dev, "no container entry for address 0x%02x\n", client->addr);
++	return -ENODEV;
++}
++
++static void tfa9874_unlock(struct tfa9874 *tfa)
++{
++	unsigned int seed = 0;
++
++	regmap_write(tfa->regmap, TFA9874_REG_HIDE_KEY, TFA9874_HIDE_KEY_UNLOCK);
++	regmap_read(tfa->regmap, TFA9874_REG_KEY1_SEED, &seed);
++	regmap_write(tfa->regmap, TFA9874_REG_KEY1, seed ^ 0x005a);
++	regmap_write(tfa->regmap, TFA9874_REG_HIDE_KEY, TFA9874_HIDE_KEY_UNLOCK);
++	tfa9874_bf_write(tfa, TFA9874_BF_MTPK, 0x5a);
++	regmap_write(tfa->regmap, TFA9874_REG_HIDE_KEY, 0);
++}
++
++static const struct reg_sequence tfa9874_init_n1a[] = {
++	{ 0x02, 0x22a8 }, { 0x51, 0x0020 }, { 0x52, 0x57dc }, { 0x58, 0x16a4 },
++	{ 0x61, 0x0110 }, { 0x66, 0x0701 }, { 0x6f, 0x00a3 }, { 0x70, 0x07f8 },
++	{ 0x73, 0x0007 }, { 0x74, 0x5068 }, { 0x75, 0x0d28 }, { 0x83, 0x0594 },
++	{ 0x84, 0x0001 }, { 0x85, 0x0001 }, { 0x88, 0x0000 }, { 0xc4, 0x2001 },
++};
++
++static const struct reg_sequence tfa9874_init_n1b[] = {
++	{ 0x02, 0x22a8 }, { 0x51, 0x0020 }, { 0x52, 0x57dc }, { 0x58, 0x16a4 },
++	{ 0x61, 0x0110 }, { 0x66, 0x0701 }, { 0x6f, 0x00a3 }, { 0x70, 0x07f8 },
++	{ 0x73, 0x0047 }, { 0x74, 0x5068 }, { 0x75, 0x0d28 }, { 0x83, 0x0595 },
++	{ 0x84, 0x0001 }, { 0x85, 0x0001 }, { 0x88, 0x0000 }, { 0xc4, 0x2001 },
++};
++
++static const struct reg_sequence tfa9874_init_n1c[] = {
++	{ 0x02, 0x22c8 }, { 0x52, 0x57dc }, { 0x53, 0x003e }, { 0x56, 0x0400 },
++	{ 0x61, 0x0110 }, { 0x6f, 0x00a5 }, { 0x70, 0x07f8 }, { 0x73, 0x0047 },
++	{ 0x74, 0x5098 }, { 0x75, 0x8d28 }, { 0x80, 0x0000 }, { 0x83, 0x0799 },
++	{ 0x84, 0x0081 },
++};
++
++static int tfa9874_tdm_width(struct tfa9874 *tfa)
++{
++	unsigned int nbck, slotlen, size;
++
++	switch (tfa->width) {
++	case 16:
++		nbck = 0; slotlen = 15; size = 15;
++		break;
++	case 24:
++		nbck = 2; slotlen = 31; size = 23;
++		break;
++	case 32:
++		nbck = 2; slotlen = 31; size = 31;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	tfa9874_bf_write(tfa, TFA9874_BF_TDMNBCK, nbck);
++	tfa9874_bf_write(tfa, TFA9874_BF_TDMSLLN, slotlen);
++	return tfa9874_bf_write(tfa, TFA9874_BF_TDMSSIZE, size);
++}
++
++static const unsigned int tfa9874_rates[] = {
++	8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 96000,
++};
++
++static int tfa9874_power_up(struct tfa9874 *tfa)
++{
++	unsigned int rev, val, i;
++	int ret;
++
++	ret = tfa9874_bf_write(tfa, TFA9874_BF_I2CR, 1);
++	if (ret)
++		return ret;
++	usleep_range(1000, 2000);
++
++	ret = regmap_read(tfa->regmap, TFA9874_REG_REVISION, &rev);
++	if (ret)
++		return ret;
++
++	tfa9874_unlock(tfa);
++	switch (rev) {
++	case 0x0a74:
++		ret = regmap_multi_reg_write(tfa->regmap, tfa9874_init_n1a,
++					     ARRAY_SIZE(tfa9874_init_n1a));
++		break;
++	case 0x0b74:
++		ret = regmap_multi_reg_write(tfa->regmap, tfa9874_init_n1b,
++					     ARRAY_SIZE(tfa9874_init_n1b));
++		break;
++	case 0x0c74:
++		ret = regmap_multi_reg_write(tfa->regmap, tfa9874_init_n1c,
++					     ARRAY_SIZE(tfa9874_init_n1c));
++		break;
++	default:
++		dev_warn(tfa->dev, "no init settings for revision 0x%04x\n", rev);
++		break;
++	}
++	if (ret)
++		return ret;
++
++	ret = tfa9874_cnt_apply(tfa);
++	if (ret) {
++		dev_err(tfa->dev, "failed to apply container settings: %d\n", ret);
++		return ret;
++	}
++
++	/* The container assumes a stream format, replace it */
++	for (i = 0; i < ARRAY_SIZE(tfa9874_rates); i++)
++		if (tfa9874_rates[i] == tfa->rate)
++			break;
++	if (i == ARRAY_SIZE(tfa9874_rates))
++		return -EINVAL;
++	tfa9874_bf_write(tfa, TFA9874_BF_AUDFS, i);
++	ret = tfa9874_tdm_width(tfa);
++	if (ret)
++		return ret;
++
++	tfa9874_bf_write(tfa, TFA9874_BF_MANSCONF, 1);
++	tfa9874_bf_write(tfa, TFA9874_BF_PWDN, 0);
++	for (i = 0; i < 50; i++) {
++		ret = tfa9874_bf_read(tfa, TFA9874_BF_CLKS, &val);
++		if (ret)
++			return ret;
++		if (val)
++			break;
++		usleep_range(1000, 2000);
++	}
++	if (!val) {
++		tfa9874_bf_read(tfa, TFA9874_BF_MANSTATE, &val);
++		dev_err(tfa->dev, "clocks not stable (manager state %u)\n", val);
++		return -ETIMEDOUT;
++	}
++
++	tfa->powered = true;
++	return 0;
++}
++
++static void tfa9874_power_down(struct tfa9874 *tfa)
++{
++	tfa9874_bf_write(tfa, TFA9874_BF_AMPE, 0);
++	tfa9874_bf_write(tfa, TFA9874_BF_MANAOOSC, 1);
++	tfa9874_bf_write(tfa, TFA9874_BF_PWDN, 1);
++	tfa->powered = false;
++}
++
++static int tfa9874_amp_event(struct snd_soc_dapm_widget *w,
++			     struct snd_kcontrol *kcontrol, int event)
++{
++	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
++	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
++
++	switch (event) {
++	case SND_SOC_DAPM_PRE_PMU:
++		return tfa9874_power_up(tfa);
++	case SND_SOC_DAPM_POST_PMD:
++		tfa9874_power_down(tfa);
++		break;
++	}
++
++	return 0;
++}
++
++static int tfa9874_mute(struct snd_soc_dai *dai, int mute, int direction)
++{
++	struct tfa9874 *tfa = snd_soc_component_get_drvdata(dai->component);
++
++	if (!tfa->powered)
++		return 0;
++
++	return tfa9874_bf_write(tfa, TFA9874_BF_AMPE, !mute);
++}
++
++static int tfa9874_hw_params(struct snd_pcm_substream *substream,
++			     struct snd_pcm_hw_params *params,
++			     struct snd_soc_dai *dai)
++{
++	struct tfa9874 *tfa = snd_soc_component_get_drvdata(dai->component);
++
++	tfa->rate = params_rate(params);
++	tfa->width = params_width(params);
++
++	return 0;
++}
++
++static int tfa9874_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_CBC_CFC)
++		return -EINVAL;
++	if ((fmt & SND_SOC_DAIFMT_FORMAT_MASK) != SND_SOC_DAIFMT_I2S)
++		return -EINVAL;
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops tfa9874_dai_ops = {
++	.hw_params = tfa9874_hw_params,
++	.set_fmt = tfa9874_set_fmt,
++	.mute_stream = tfa9874_mute,
++	.no_capture_mute = 1,
++};
++
++static struct snd_soc_dai_driver tfa9874_dai = {
++	.name = "tfa9874-hifi",
++	.playback = {
++		.stream_name = "HiFi Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_8000_96000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
++			   SNDRV_PCM_FMTBIT_S32_LE,
++	},
++	.ops = &tfa9874_dai_ops,
++};
++
++static const struct snd_soc_dapm_widget tfa9874_dapm_widgets[] = {
++	SND_SOC_DAPM_AIF_IN("AIF IN", "HiFi Playback", 0, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_OUT_DRV_E("Amp", SND_SOC_NOPM, 0, 0, NULL, 0,
++			       tfa9874_amp_event,
++			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
++	SND_SOC_DAPM_OUTPUT("OUT"),
++};
++
++static const struct snd_soc_dapm_route tfa9874_dapm_routes[] = {
++	{ "Amp", NULL, "AIF IN" },
++	{ "OUT", NULL, "Amp" },
++};
++
++static const struct snd_soc_component_driver tfa9874_component = {
++	.dapm_widgets = tfa9874_dapm_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(tfa9874_dapm_widgets),
++	.dapm_routes = tfa9874_dapm_routes,
++	.num_dapm_routes = ARRAY_SIZE(tfa9874_dapm_routes),
++	.use_pmdown_time = 1,
++	.endianness = 1,
++};
++
++static const struct regmap_config tfa9874_regmap = {
++	.reg_bits = 8,
++	.val_bits = 16,
++	.max_register = 0xff,
++	.val_format_endian = REGMAP_ENDIAN_BIG,
++	.cache_type = REGCACHE_NONE,
++};
++
++static int tfa9874_mtp_read(void *priv, unsigned int offset, void *val,
++			    size_t bytes)
++{
++	struct tfa9874 *tfa = priv;
++	unsigned int i, word;
++	int ret;
++
++	for (i = 0; i < bytes / 2; i++) {
++		ret = regmap_read(tfa->regmap, TFA9874_REG_MTP + offset / 2 + i,
++				  &word);
++		if (ret)
++			return ret;
++		put_unaligned_le16(word, (u8 *)val + 2 * i);
++	}
++
++	return 0;
++}
++
++static int tfa9874_register_mtp(struct tfa9874 *tfa)
++{
++	struct nvmem_config config = {
++		.dev = tfa->dev,
++		.name = dev_name(tfa->dev),
++		.id = NVMEM_DEVID_NONE,
++		.read_only = true,
++		.root_only = true,
++		.reg_read = tfa9874_mtp_read,
++		.priv = tfa,
++		.size = 2 * TFA9874_MTP_WORDS,
++		.word_size = 2,
++		.stride = 2,
++	};
++
++	return PTR_ERR_OR_ZERO(devm_nvmem_register(tfa->dev, &config));
++}
++
++static void tfa9874_release_fw(void *data)
++{
++	release_firmware(data);
++}
++
++static void tfa9874_disable_vddd(void *data)
++{
++	regulator_disable(data);
++}
++
++static int tfa9874_i2c_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	const char *fw_name = "tfa98xx.cnt";
++	struct tfa9874 *tfa;
++	unsigned int rev;
++	int ret;
++
++	tfa = devm_kzalloc_obj(dev, *tfa);
++	if (!tfa)
++		return -ENOMEM;
++	tfa->dev = dev;
++	tfa->rate = 48000;
++	tfa->width = 16;
++	i2c_set_clientdata(client, tfa);
++
++	device_property_read_string(dev, "firmware-name", &fw_name);
++
++	tfa->vddd = devm_regulator_get(dev, "vddd");
++	if (IS_ERR(tfa->vddd))
++		return dev_err_probe(dev, PTR_ERR(tfa->vddd), "failed to get vddd\n");
++	ret = regulator_enable(tfa->vddd);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, tfa9874_disable_vddd, tfa->vddd);
++	if (ret)
++		return ret;
++
++	tfa->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(tfa->reset))
++		return dev_err_probe(dev, PTR_ERR(tfa->reset), "failed to get reset\n");
++	if (tfa->reset) {
++		gpiod_set_value_cansleep(tfa->reset, 1);
++		usleep_range(10000, 11000);
++		gpiod_set_value_cansleep(tfa->reset, 0);
++		usleep_range(10000, 11000);
++	}
++
++	tfa->regmap = devm_regmap_init_i2c(client, &tfa9874_regmap);
++	if (IS_ERR(tfa->regmap))
++		return PTR_ERR(tfa->regmap);
++
++	ret = regmap_read(tfa->regmap, TFA9874_REG_REVISION, &rev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read revision\n");
++	if ((rev & 0xff) != TFA9874_REV_ID)
++		return dev_err_probe(dev, -ENODEV, "unexpected revision 0x%04x\n", rev);
++
++	ret = request_firmware(&tfa->cnt, fw_name, dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to load %s\n", fw_name);
++	ret = devm_add_action_or_reset(dev, tfa9874_release_fw, (void *)tfa->cnt);
++	if (ret)
++		return ret;
++
++	tfa9874_power_down(tfa);
++
++	ret = tfa9874_register_mtp(tfa);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register the MTP\n");
++
++	return devm_snd_soc_register_component(dev, &tfa9874_component,
++					       &tfa9874_dai, 1);
++}
++
++static const struct of_device_id tfa9874_of_match[] = {
++	{ .compatible = "nxp,tfa9874" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, tfa9874_of_match);
++
++static const struct i2c_device_id tfa9874_i2c_id[] = {
++	{ "tfa9874" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, tfa9874_i2c_id);
++
++static struct i2c_driver tfa9874_i2c_driver = {
++	.driver = {
++		.name = "tfa9874",
++		.of_match_table = tfa9874_of_match,
++	},
++	.probe = tfa9874_i2c_probe,
++	.id_table = tfa9874_i2c_id,
++};
++module_i2c_driver(tfa9874_i2c_driver);
++
++MODULE_DESCRIPTION("ASoC NXP TFA9874 speaker amplifier driver");
++MODULE_LICENSE("GPL");

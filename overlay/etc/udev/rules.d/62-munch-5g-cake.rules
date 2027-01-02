@@ -1,0 +1,3 @@
+# CAKE on the 5G uplink: per-flow fairness + ACK filtering, NAT-aware when this phone forwards for a router.
+# shortcut: no bandwidth set (unshaped), so modem-side bufferbloat remains; add `bandwidth <~90% of measured uplink>` to shape.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="rmnet_data0", RUN+="/usr/sbin/tc qdisc replace dev %k root cake besteffort nat ack-filter"

@@ -1,0 +1,24 @@
+[Unit]
+Description=K40S local hardware controls
+Wants=munch-charge-guard.service
+After=munch-charge-guard.service
+
+[Service]
+User=root
+RuntimeDirectory=munch-control munch-usb
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=munch-power munch-usb
+EnvironmentFile=-/etc/default/munch-charge-guard
+ExecStart=/usr/bin/python3 /usr/local/sbin/munch-control-helper.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=-/run/munch-power -/run/munch-usb -/etc/default/munch-charge-guard
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

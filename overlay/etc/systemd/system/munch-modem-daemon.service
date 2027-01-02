@@ -8,6 +8,10 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/munch-modem.conf
+# Complete WDA before IMSD/IPv6 and the ordered IPv4 service can open WDS.
+# Keep WMS available even when the modem does not support this data format.
+ExecStartPre=-/usr/bin/python3 /usr/local/sbin/munch-modem-daemon.py --prepare-qmap
 ExecStart=/usr/bin/python3 /usr/local/sbin/munch-modem-daemon.py
 Restart=on-failure
 RestartSec=5

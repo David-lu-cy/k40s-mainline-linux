@@ -9,6 +9,7 @@ set -euo pipefail
 SUITE="trixie"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SSH_AUTHORIZED_KEY="${SSH_AUTHORIZED_KEY:-}"
+ENABLE_DOCKER="${ENABLE_DOCKER:-1}"
 
 STAGE_MODE="all"
 if [[ "${1:-}" == "--stage" ]]; then
@@ -53,7 +54,8 @@ populate_base_tree() {
   sudo find "$root_dir/usr/local" -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
   sudo cp -f "$modem_bins"/* "$root_dir/usr/local/sbin/"
   sudo chmod 0755 \
-    "$root_dir/usr/local/bin/munch-dashboard.py" \
+    "$root_dir/usr/local/bin/"* \
+    "$root_dir/etc/munch-desktop/labwc/autostart" \
     "$root_dir/usr/local/sbin/"*
 
   for sub in proc sys dev dev/pts; do
@@ -67,9 +69,10 @@ populate_base_tree() {
   sudo cp -L /etc/resolv.conf "$root_dir/etc/resolv.conf"
 
   echo "==> Installing packages, NTP/DNS daemons, hardened SSH, and systemd services ($ui_mode)..."
-  sudo chroot "$root_dir" /bin/bash -euo pipefail -s "$ui_mode" "$SSH_AUTHORIZED_KEY" <<'CHROOT_EOF'
+  sudo chroot "$root_dir" /bin/bash -euo pipefail -s "$ui_mode" "$SSH_AUTHORIZED_KEY" "$ENABLE_DOCKER" <<'CHROOT_EOF'
 UI_MODE="$1"
 INJECTED_SSH_KEY="$2"
+ENABLE_DOCKER="$3"
 export DEBIAN_FRONTEND=noninteractive
 
 cat > /usr/sbin/policy-rc.d <<'EOF'
@@ -81,7 +84,7 @@ chmod 0755 /usr/sbin/policy-rc.d
 apt-get update
 apt-get install -y --no-install-recommends \
   systemd-sysv systemd-timesyncd systemd-resolved udev dbus sudo openssh-server \
-  network-manager dnsmasq-base nftables iproute2 iputils-ping curl ca-certificates \
+  apparmor network-manager dnsmasq-base nftables iproute2 iputils-ping curl ca-certificates \
   kmod wireless-regdb wpasupplicant iw alsa-utils bluez python3 jq htop btop \
   nano less parted e2fsprogs dosfstools util-linux zstd
 
@@ -98,9 +101,19 @@ systemctl mask rmtfs.service tqftpserv.service 2>/dev/null || true
 
 if [[ "$UI_MODE" == "dashboard-a" ]]; then
   apt-get install -y --no-install-recommends \
-    seatd cage cog wlopm wlr-randr libwpebackend-fdo-1.0-1 libgl1-mesa-dri \
+    seatd cage cog wlopm wlr-randr bubblewrap xdg-dbus-proxy \
+    libwpebackend-fdo-1.0-1 libgl1-mesa-dri \
     libegl-mesa0 mesa-vulkan-drivers fonts-noto-cjk
+  apt-get install -y --no-install-recommends chromium chromium-sandbox || \
+    echo "Chromium unavailable, using Cog for the kiosk" >&2
   systemctl enable seatd.service munch-kiosk.service
+fi
+
+if [[ "$UI_MODE" == "dashboard-a" || "$UI_MODE" == "remote-desktop" ]]; then
+  apt-get install -y --no-install-recommends \
+    labwc wayvnc foot waybar fuzzel wl-clipboard dbus-daemon openssl \
+    wlr-randr fonts-noto-cjk xdg-utils libgl1-mesa-dri libegl-mesa0
+  systemctl enable munch-desktop.service
 fi
 
 if ! id -u linux >/dev/null 2>&1; then
@@ -137,8 +150,12 @@ Match Address 172.16.42.0/24,127.0.0.1,::1
 EOF
 fi
 
+if [[ "$ENABLE_DOCKER" == "1" && -x /usr/local/sbin/munch-install-docker-ce.sh ]]; then
+  /usr/local/sbin/munch-install-docker-ce.sh --chroot-build
+fi
+
 systemctl enable ssh.service 2>/dev/null || systemctl enable sshd.service 2>/dev/null || true
-systemctl enable NetworkManager.service nftables.service systemd-timesyncd.service systemd-resolved.service fstrim.timer
+systemctl enable NetworkManager.service apparmor.service nftables.service systemd-timesyncd.service systemd-resolved.service fstrim.timer
 # munch-modem.service is intentionally NOT enabled by default so SIM-less devices never poll modem at boot
 systemctl enable \
   munch-growfs.service \
@@ -146,7 +163,10 @@ systemctl enable \
   munch-zram.service \
   munch-usb-gadget.service \
   munch-usb-dhcp.service \
+  munch-charge-guard.service \
+  munch-control-helper.service \
   munch-dashboard.service \
+  munch-health-doctor.timer \
   munch-tqftpserv-v3.service \
   munch-modem-poweroff.service
 
@@ -166,11 +186,13 @@ CHROOT_EOF
 
 assemble_sparse_ext4() {
   local src_tree_or_tar="$1" modules_dir="$2" out_dir="$3" ui_mode="$4"
-  local img_size="3584M"
+  local img_size="5120M"
   local out_name="munch-rootfs-userdata.simg"
   if [[ "$ui_mode" == "headless-server" ]]; then
-    img_size="2560M"
+    img_size="3840M"
     out_name="munch-rootfs-userdata-headless.simg"
+  elif [[ "$ui_mode" == "remote-desktop" ]]; then
+    out_name="munch-rootfs-userdata-desktop.simg"
   fi
 
   local raw_img="$out_dir/munch-rootfs-raw-${ui_mode}.img"
@@ -257,11 +279,13 @@ case "$STAGE_MODE" in
     mkdir -p "${3:?}"
     OUT_DIR="$(cd "$3" && pwd)"
     UI_MODE="${4:-dashboard-a}"
-    img_size="3584M"
+    img_size="5120M"
     out_name="munch-rootfs-userdata.simg"
     if [[ "$UI_MODE" == "headless-server" ]]; then
-      img_size="2560M"
+      img_size="3840M"
       out_name="munch-rootfs-userdata-headless.simg"
+    elif [[ "$UI_MODE" == "remote-desktop" ]]; then
+      out_name="munch-rootfs-userdata-desktop.simg"
     fi
     RAW_IMG="$OUT_DIR/munch-rootfs-raw-${UI_MODE}.img"
     SPARSE_IMG="$OUT_DIR/$out_name"

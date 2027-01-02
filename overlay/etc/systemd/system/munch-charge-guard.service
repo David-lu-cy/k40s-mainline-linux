@@ -1,0 +1,13 @@
+[Unit]
+Description=Redmi K40S battery charge and temperature guard
+
+[Service]
+EnvironmentFile=-/etc/default/munch-charge-guard
+RuntimeDirectory=munch-power
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 /usr/local/sbin/munch-charge-guard.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

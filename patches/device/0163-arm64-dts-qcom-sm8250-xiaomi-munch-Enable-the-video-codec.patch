@@ -1,0 +1,28 @@
+From 0dd55676ea0a900bceade21112237171b954144a Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Sat, 5 Dec 2026 17:16:35 +0500
+Subject: [PATCH] arm64: dts: qcom: sm8250-xiaomi-munch: Enable the video codec
+
+The firmware is the signed venus.mbn from the modem partition of the phone.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+index bf513ec3b74721..5ba5a5b4e48b5e 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+@@ -1176,6 +1176,11 @@
+ 	status = "okay";
+ };
+ 
++&venus {
++	firmware-name = "qcom/sm8250/xiaomi/munch/venus.mbn";
++	status = "okay";
++};
++
+ &tlmm {
+ 	/* Used by the secure world, reading them aborts */
+ 	gpio-reserved-ranges = <28 4>, <40 4>;

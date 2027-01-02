@@ -1,0 +1,94 @@
+From 6a563b872f9f3885a0b8283f95fd6e759fcf62c2 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Sat, 5 Dec 2026 19:58:05 +0500
+Subject: [PATCH] bus: mhi: host: pci_generic: Add the ADSP and voice channels
+ of the SDX55
+
+The ADSP drives channels 50, 51, 70 and 71 of the modem itself with an
+event ring in its own memory, and the voice mailbox of the modem is
+announced on channel 80. Describe them as offload channels so that drivers
+can bind.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/bus/mhi/host/pci_generic.c | 53 ++++++++++++++++++++++++++++--
+ 1 file changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index 1cefdc9f908178..4515b223f08042 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -417,6 +417,49 @@ static const struct mhi_pci_dev_info mhi_qcom_sdx55_info = {
+ 	.sideband_wake = false,
+ };
+ 
++/*
++ * Channels the ADSP drives itself through the MHI satellite: the host only
++ * starts and resets them. They are bidirectional; the host side sees them as
++ * downlink channels so that they get a device.
++ */
++#define MHI_CHANNEL_CONFIG_OFFLOAD(ch_num, ch_name, ev_ring) \
++	{						\
++		.num = ch_num,				\
++		.name = ch_name,			\
++		.num_elements = 1,			\
++		.event_ring = ev_ring,			\
++		.dir = DMA_FROM_DEVICE,			\
++		.ee_mask = BIT(MHI_EE_AMSS),		\
++		.offload_channel = true,		\
++	}
++
++/* Event ring the ADSP keeps in its own memory */
++#define MHI_EVENT_CONFIG_OFFLOAD(ev_ring)	\
++	{					\
++		.num_elements = 0,		\
++		.irq = 0,			\
++		.mode = MHI_DB_BRST_ENABLE,	\
++		.data_type = MHI_ER_DATA,	\
++		.channel = U32_MAX,		\
++		.client_managed = true,		\
++		.offload_channel = true,	\
++	}
++
++static struct mhi_event_config mhi_qcom_sdx55_flashless_events[] = {
++	/* first ring is control+data ring */
++	MHI_EVENT_CONFIG_CTRL(0, 64),
++	/* DIAG dedicated event ring */
++	MHI_EVENT_CONFIG_DATA(1, 128),
++	/* Software channels dedicated event ring */
++	MHI_EVENT_CONFIG_SW_DATA(2, 64),
++	MHI_EVENT_CONFIG_SW_DATA(3, 64),
++	/* Hardware channels request dedicated hardware event rings */
++	MHI_EVENT_CONFIG_HW_DATA(4, 1024, 100),
++	MHI_EVENT_CONFIG_HW_DATA(5, 2048, 101),
++	/* ADSP channels, used for voice calls */
++	MHI_EVENT_CONFIG_OFFLOAD(6),
++};
++
+ /* The uplink ring of SAHARA has room for a transfer of 1 MiB */
+ static const struct mhi_channel_config mhi_qcom_sdx55_flashless_channels[] = {
+ 	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 64, 0),
+@@ -436,6 +479,12 @@ static const struct mhi_channel_config mhi_qcom_sdx55_flashless_channels[] = {
+ 	MHI_CHANNEL_CONFIG_DL_FP(35, "FIREHOSE", 32, 0),
+ 	MHI_CHANNEL_CONFIG_UL(46, "IP_SW0", 64, 2),
+ 	MHI_CHANNEL_CONFIG_DL(47, "IP_SW0", 64, 3),
++	MHI_CHANNEL_CONFIG_OFFLOAD(50, "ADSP_0", 6),
++	MHI_CHANNEL_CONFIG_OFFLOAD(51, "ADSP_1", 6),
++	MHI_CHANNEL_CONFIG_OFFLOAD(70, "ADSP_2", 6),
++	MHI_CHANNEL_CONFIG_OFFLOAD(71, "ADSP_3", 6),
++	/* Voice mailbox shared by the ADSP and the modem */
++	MHI_CHANNEL_CONFIG_OFFLOAD(80, "AUDIO_VOICE_0", 0),
+ 	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 128, 4),
+ 	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 128, 5),
+ };
+@@ -445,8 +494,8 @@ static const struct mhi_controller_config mhi_qcom_sdx55_flashless_config = {
+ 	.timeout_ms = 8000,
+ 	.num_channels = ARRAY_SIZE(mhi_qcom_sdx55_flashless_channels),
+ 	.ch_cfg = mhi_qcom_sdx55_flashless_channels,
+-	.num_events = ARRAY_SIZE(modem_qcom_v1_mhi_events),
+-	.event_cfg = modem_qcom_v1_mhi_events,
++	.num_events = ARRAY_SIZE(mhi_qcom_sdx55_flashless_events),
++	.event_cfg = mhi_qcom_sdx55_flashless_events,
+ };
+ 
+ static const struct mhi_pci_dev_info mhi_qcom_sdx55_flashless_info = {

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+  <menu id="root-menu" label="K40S Wayland">
+    <item label="终端 (Foot)">
+      <action name="Execute" command="foot" />
+    </item>
+    <item label="应用启动器 (Fuzzel)">
+      <action name="Execute" command="fuzzel" />
+    </item>
+    <separator />
+    <item label="网页浏览器 (Chromium)">
+      <action name="Execute" command="/usr/local/bin/munch-browser" />
+    </item>
+    <item label="文件管理器 (PCManFM)">
+      <action name="Execute" command="pcmanfm" />
+    </item>
+    <item label="文本编辑器 (Mousepad)">
+      <action name="Execute" command="mousepad" />
+    </item>
+    <item label="系统监控 (btop)">
+      <action name="Execute" command="foot -e btop" />
+    </item>
+    <separator />
+    <item label="K40S 控制台 (:8090)">
+      <action name="Execute" command="/usr/local/bin/munch-browser http://127.0.0.1:8090" />
+    </item>
+    <item label="用默认浏览器打开仪表盘">
+      <action name="Execute" command="xdg-open http://127.0.0.1:8090" />
+    </item>
+    <separator />
+    <menu id="res-menu" label="虚拟屏幕分辨率">
+      <item label="1920x1080 (1080p)">
+        <action name="Execute" command="/usr/local/bin/munch-desktop-ctl mode 1920x1080@60Hz" />
+      </item>
+      <item label="1600x900 (900p)">
+        <action name="Execute" command="/usr/local/bin/munch-desktop-ctl mode 1600x900@60Hz" />
+      </item>
+      <item label="1280x720 (720p)">
+        <action name="Execute" command="/usr/local/bin/munch-desktop-ctl mode 1280x720@60Hz" />
+      </item>
+      <item label="2400x1080 (K40S)">
+        <action name="Execute" command="/usr/local/bin/munch-desktop-ctl mode 2400x1080@60Hz" />
+      </item>
+    </menu>
+  </menu>
+</openbox_menu>

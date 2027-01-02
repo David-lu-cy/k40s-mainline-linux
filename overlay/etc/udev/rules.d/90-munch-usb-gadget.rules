@@ -1,2 +1,4 @@
-SUBSYSTEM=="udc", ACTION=="add", RUN+="/usr/local/sbin/munch-usb-gadget.sh"
-SUBSYSTEM=="usb_role", ACTION=="change", RUN+="/usr/local/sbin/munch-usb-gadget.sh"
+# Keep NetworkManager from starting a DHCP client on the management interface.
+SUBSYSTEM=="net", KERNEL=="usb0", ENV{NM_UNMANAGED}="1"
+SUBSYSTEM=="udc", ACTION=="add", RUN+="/usr/bin/systemctl --no-block start munch-usb-gadget.service"
+SUBSYSTEM=="usb_role", ACTION=="change", RUN+="/usr/bin/systemctl --no-block start munch-usb-gadget.service"

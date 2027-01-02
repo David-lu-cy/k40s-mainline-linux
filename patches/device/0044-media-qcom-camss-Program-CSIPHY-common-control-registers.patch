@@ -1,0 +1,71 @@
+From e47d8c559353c193c0c057cf9cbf49db966e6ede Mon Sep 17 00:00:00 2001
+From: Jigarkumar Zala <jigarkumar.zala@oss.qualcomm.com>
+Date: Fri, 17 Jul 2026 16:13:26 -0700
+Subject: [PATCH] media: qcom: camss: Program CSIPHY common control registers
+
+Program the CSIPHY common-control registers during lane enable so
+SA8775P uses the required 3-phase 1.5 Gsps reset-release values for
+both C-PHY and D-PHY. Keep the existing reset-release value for the
+other CAMSS variants.
+
+Co-developed-by: Anusha Arun Nandi <anusha.nandi@oss.qualcomm.com>
+Signed-off-by: Anusha Arun Nandi <anusha.nandi@oss.qualcomm.com>
+Signed-off-by: Jigarkumar Zala <jigarkumar.zala@oss.qualcomm.com>
+---
+ .../qcom/camss/camss-csiphy-3ph-1-0.c         | 36 ++++++++++++++++---
+ 1 file changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index 3832acc1acac4e..d75f7f6a4ff0d5 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -1031,8 +1031,6 @@ static void csiphy_reset(struct csiphy_device *csiphy)
+ 	writel_relaxed(0x1, csiphy->base +
+ 		      CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
+ 	usleep_range(5000, 8000);
+-	writel_relaxed(0x0, csiphy->base +
+-		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
+ }
+ 
+ static irqreturn_t csiphy_isr(int irq, void *dev)
+@@ -1343,9 +1341,37 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 	writel_relaxed(val, csiphy->base +
+ 		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 6));
+ 
+-	val = 0x02;
+-	writel_relaxed(val, csiphy->base +
+-		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 7));
++	switch (csiphy->camss->res->version) {
++	case CAMSS_8300:
++	case CAMSS_8775P:
++		if (c->phy_cfg == V4L2_MBUS_CSI2_CPHY) {
++			val = 0x5A;
++			writel_relaxed(val, csiphy->base +
++				       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 7));
++			val = 0xE;
++			writel_relaxed(val, csiphy->base +
++				       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
++		} else {
++			val = 0x02;
++			writel_relaxed(val, csiphy->base +
++				       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 7));
++			writel_relaxed(val, csiphy->base +
++				       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
++		}
++		break;
++	case CAMSS_7280:
++	case CAMSS_8250:
++	case CAMSS_8280XP:
++	case CAMSS_845:
++	default:
++		val = 0x02;
++		writel_relaxed(val, csiphy->base +
++			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 7));
++		val = 0x0;
++		writel_relaxed(val, csiphy->base +
++			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
++		break;
++	}
+ 
+ 	val = 0x00;
+ 	writel_relaxed(val, csiphy->base +

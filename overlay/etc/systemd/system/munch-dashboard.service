@@ -1,6 +1,7 @@
 [Unit]
 Description=Redmi K40S OLED Metrics & Burn-in Guard Server (:8090)
-After=network.target
+Wants=munch-control-helper.service
+After=network.target munch-control-helper.service
 
 [Service]
 Type=simple

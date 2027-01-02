@@ -9,6 +9,7 @@ StartLimitBurst=3
 [Service]
 Type=simple
 ExecStart=/usr/local/sbin/munch-modem-ctl.sh start
+ExecReload=/bin/kill -USR1 $MAINPID
 TimeoutStartSec=150
 TimeoutStopSec=10
 Restart=on-failure

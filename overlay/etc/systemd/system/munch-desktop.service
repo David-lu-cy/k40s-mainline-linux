@@ -1,0 +1,27 @@
+[Unit]
+Description=Redmi K40S Headless Wayland Remote Desktop (labwc + wayvnc)
+After=network.target systemd-user-sessions.service
+ConditionFileIsExecutable=/usr/bin/labwc
+ConditionFileIsExecutable=/usr/bin/wayvnc
+
+[Service]
+Type=simple
+User=linux
+Group=linux
+SupplementaryGroups=video render audio plugdev
+WorkingDirectory=/home/linux
+EnvironmentFile=-/etc/default/munch-desktop
+RuntimeDirectory=munch-desktop
+RuntimeDirectoryMode=0700
+StateDirectory=munch-desktop
+StateDirectoryMode=0750
+Environment=HOME=/home/linux
+Environment=USER=linux
+Environment=XDG_RUNTIME_DIR=/run/munch-desktop
+ExecStartPre=+/usr/local/sbin/munch-desktop-launch.sh --init
+ExecStart=/usr/local/sbin/munch-desktop-launch.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

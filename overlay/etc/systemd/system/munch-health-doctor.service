@@ -1,0 +1,16 @@
+[Unit]
+Description=K40S read-only health check
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/munch-health-doctor check
+TimeoutStartSec=90
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6

@@ -1,0 +1,78 @@
+From 2eabddbf399c0feae1886b0c9808a531a2ab8855 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Sat, 5 Dec 2026 19:20:46 +0500
+Subject: [PATCH] arm64: dts: qcom: sm8250-xiaomi-munch: Add the voice services
+
+Describe the MVM, CVS and CVP services of the ADSP, the voice mailbox of
+the SDX55 and a CS-Voice link on the sound card.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ .../boot/dts/qcom/sm8250-xiaomi-munch.dts     | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+index 5ba5a5b4e48b5e..a0c205a901c1ba 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch.dts
+@@ -13,8 +13,10 @@
+ #include <dt-bindings/leds/common.h>
+ #include <dt-bindings/media/video-interfaces.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
++#include <dt-bindings/soc/qcom,apr.h>
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <dt-bindings/sound/qcom,q6asm.h>
++#include <dt-bindings/sound/qcom,q6voice.h>
+ #include <dt-bindings/spmi/spmi.h>
+ #include "sm8250.dtsi"
+ #include "pm8150.dtsi"
+@@ -313,6 +315,14 @@
+ 			};
+ 		};
+ 
++		voice-dai-link {
++			link-name = "CS-Voice";
++
++			cpu {
++				sound-dai = <&q6voicedai CS_VOICE>;
++			};
++		};
++
+ 		speaker-dai-link {
+ 			link-name = "Speaker Playback";
+ 
+@@ -996,6 +1006,34 @@
+ 	status = "okay";
+ };
+ 
++/* Voice services of the ADSP; calls of the SDX55 go through a mailbox */
++&{/soc@0/remoteproc@17300000/glink-edge/apr} {
++	q6mvm: apr-service@9 {
++		compatible = "qcom,q6mvm";
++		reg = <APR_SVC_ADSP_MVM>;
++
++		q6voicedai: dais {
++			compatible = "qcom,q6voice-dais";
++			#sound-dai-cells = <1>;
++		};
++
++		voice-mailbox {
++			compatible = "qcom,q6voice-mailbox";
++			iommus = <&apps_smmu 0x1801 0x0>;
++		};
++	};
++
++	q6cvs: apr-service@a {
++		compatible = "qcom,q6cvs";
++		reg = <APR_SVC_ADSP_CVS>;
++	};
++
++	q6cvp: apr-service@b {
++		compatible = "qcom,q6cvp";
++		reg = <APR_SVC_ADSP_CVP>;
++	};
++};
++
+ &q6afedai {
+ 	dai@20 {
+ 		reg = <TERTIARY_MI2S_RX>;

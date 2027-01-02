@@ -1,0 +1,22 @@
+From b52df00d674fb738006d1ad1ebec84daed288b1d Mon Sep 17 00:00:00 2001
+From: Sam Day <me@samcday.com>
+Date: Fri, 11 Sep 2026 11:26:32 +1000
+Subject: [PATCH] tee: qseecom: wipe application invoke staging before release
+
+---
+ drivers/tee/qseecom/core.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/tee/qseecom/core.c b/drivers/tee/qseecom/core.c
+index 296e7175588223..00ab4eb406e9f9 100644
+--- a/drivers/tee/qseecom/core.c
++++ b/drivers/tee/qseecom/core.c
+@@ -982,6 +982,8 @@ static int qseecom_tee_invoke_func(struct tee_context *ctx,
+ 		}
+ 
+ out_free:
++		/* Clear credentials and other sensitive application data. */
++		memzero_explicit(b, bc.initial_size);
+ 		qcom_tzmem_free(b);
+ 		qcom_tzmem_pool_free(bp);
+ 

@@ -1,0 +1,690 @@
+From d116cc8ad290524baaba00c303f9a3c784dee5f4 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Sat, 5 Dec 2026 19:58:05 +0500
+Subject: [PATCH] bus: mhi: host: Add the MHI satellite for the ADSP
+
+Port the mhi_satellite driver of the Qualcomm 4.19 kernels. Over the
+mhi_sat GLINK channel the ADSP asks the host to map its memory for the
+modem, to point channel and event ring contexts at its own and to start or
+reset its channels. Voice calls of an SDX55 next to SM8250 go this way.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/bus/mhi/host/Kconfig     |  14 +
+ drivers/bus/mhi/host/Makefile    |   3 +
+ drivers/bus/mhi/host/satellite.c | 632 +++++++++++++++++++++++++++++++
+ 3 files changed, 649 insertions(+)
+ create mode 100644 drivers/bus/mhi/host/satellite.c
+
+diff --git a/drivers/bus/mhi/host/Kconfig b/drivers/bus/mhi/host/Kconfig
+index 627c57948235aa..b1122fbff929d0 100644
+--- a/drivers/bus/mhi/host/Kconfig
++++ b/drivers/bus/mhi/host/Kconfig
+@@ -29,4 +29,18 @@ config MHI_BUS_PCI_GENERIC
+ 	  This driver provides MHI PCI controller driver for devices such as
+ 	  Qualcomm SDX55 based PCIe modems.
+ 
++config MHI_BUS_SATELLITE
++	tristate "MHI satellite for the ADSP"
++	depends on MHI_BUS
++	depends on PCI
++	depends on RPMSG
++	help
++	  Lets the ADSP drive its own channels of a PCIe modem, such as an
++	  SDX55 next to SM8250. Over a GLINK channel the ADSP asks the host
++	  to map its memory for the modem, to point channel and event ring
++	  contexts at its own and to start or reset its channels. Voice
++	  calls of such a modem need it.
++
++	  If unsure, say N.
++
+ source "drivers/bus/mhi/host/clients/Kconfig"
+diff --git a/drivers/bus/mhi/host/Makefile b/drivers/bus/mhi/host/Makefile
+index 2a16008aeb3812..480388f6bb2070 100644
+--- a/drivers/bus/mhi/host/Makefile
++++ b/drivers/bus/mhi/host/Makefile
+@@ -5,3 +5,6 @@ mhi-$(CONFIG_MHI_BUS_DEBUG) += debugfs.o
+ obj-$(CONFIG_MHI_BUS_PCI_GENERIC) += mhi_pci_generic.o
+ mhi_pci_generic-y += pci_generic.o
+ obj-y += clients/
++
++obj-$(CONFIG_MHI_BUS_SATELLITE) += mhi_satellite.o
++mhi_satellite-y += satellite.o
+diff --git a/drivers/bus/mhi/host/satellite.c b/drivers/bus/mhi/host/satellite.c
+new file mode 100644
+index 00000000000000..a54d0bfaebfa3e
+--- /dev/null
++++ b/drivers/bus/mhi/host/satellite.c
+@@ -0,0 +1,632 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MHI satellite: lets the ADSP drive its own channels of a PCIe modem.
++ *
++ * Based on the mhi_satellite driver of the Qualcomm 4.19 kernels,
++ * Copyright (c) 2019, The Linux Foundation. All rights reserved.
++ *
++ * The ADSP talks to an external modem (SDX55 next to SM8250) over offload
++ * channels of the modem's MHI controller: it keeps their rings in its own
++ * memory and rings the doorbells itself. Over the "mhi_sat" GLINK channel it
++ * asks the host to map its memory for the modem, to point the channel and
++ * event ring contexts at its own contexts, and to start or reset channels.
++ * Voice calls of the modem need this link.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/list.h>
++#include <linux/mhi.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pci.h>
++#include <linux/rpmsg.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include "internal.h"
++
++/* Packet types of the satellite protocol (MHI ring elements) */
++#define SAT_PKT_RESET_CHAN_CMD		0x10
++#define SAT_PKT_START_CHAN_CMD		0x12
++#define SAT_PKT_STATE_CHANGE_EVENT	0x20
++#define SAT_PKT_CMD_COMPLETION_EVENT	0x21
++#define SAT_PKT_EE_EVENT		0x40
++#define SAT_PKT_CTXT_UPDATE_CMD		0x64
++#define SAT_PKT_IOMMU_MAP_CMD		0x65
++#define SAT_PKT_CFG_EVENT		0x6e
++#define SAT_PKT_SYS_ERR_CMD		0xff
++
++#define SAT_CC_INVALID			0x0
++#define SAT_CC_SUCCESS			0x1
++
++#define SAT_CTXT_TYPE_GENERIC		0xa
++
++#define SAT_MAJOR_VERSION		1
++#define SAT_MINOR_VERSION		0
++#define SAT_RESERVED_SEQ		0xffff
++
++#define SAT_MSG_ID_CMD			0xc
++#define SAT_MSG_ID_EVT			0xe
++
++#define SAT_TRE_PTR(t)			le64_to_cpu((t)->ptr)
++#define SAT_TRE_SIZE(t)			le32_to_cpu((t)->dword[0])
++#define SAT_TRE_CCS(t)			((le32_to_cpu((t)->dword[0]) >> 24) & 0xff)
++#define SAT_TRE_ID(t)			((le32_to_cpu((t)->dword[1]) >> 24) & 0xff)
++#define SAT_TRE_TYPE(t)			((le32_to_cpu((t)->dword[1]) >> 16) & 0xff)
++#define SAT_TRE_IS_EVENT_CTXT(t)	(le32_to_cpu((t)->dword[1]) & 0x1)
++
++/* Unique ID of the modem, from its place on the PCI bus */
++#define SAT_DEVICE_ID(dev, domain, bus, slot) \
++	(((dev) & 0xffff) << 16 | ((domain) & 0xf) << 12 | \
++	 ((bus) & 0xff) << 4 | ((slot) & 0xf))
++
++/* The ADSP channels of the modem */
++#define SAT_MAX_DEVICES			4
++
++struct sat_tre {
++	__le64 ptr;
++	__le32 dword[2];
++} __packed;
++
++struct sat_header {
++	__le16 major_ver;
++	__le16 minor_ver;
++	__le16 msg_id;
++	__le16 seq;
++	__le16 reply_seq;
++	__le16 payload_size;
++	__le32 dev_id;
++	u8 reserved[8];
++} __packed;
++
++/* Context the ADSP keeps itself; the host context only points to it */
++struct sat_generic_ctxt {
++	__le32 reserved0;
++	__le32 type;
++	__le32 reserved1;
++	__le64 ctxt_base;
++	__le64 ctxt_size;
++	__le64 reserved[2];
++} __packed;
++
++static_assert(sizeof(struct sat_generic_ctxt) == sizeof(struct mhi_chan_ctxt));
++static_assert(sizeof(struct sat_generic_ctxt) == sizeof(struct mhi_event_ctxt));
++
++struct sat_map {
++	struct list_head node;
++	phys_addr_t phys;
++	dma_addr_t iova;
++	size_t len;
++};
++
++struct sat_packet {
++	struct list_head node;
++	int len;
++	u8 msg[];
++};
++
++struct sat_device {
++	struct mhi_device *mhi_dev;
++	bool started;
++};
++
++/* There is one modem and one ADSP */
++struct mhi_sat {
++	/* Protects everything below but the packet list */
++	struct mutex lock;
++	struct rpmsg_device *rpdev;
++	struct mhi_controller *mhi_cntrl;
++	struct sat_device devs[SAT_MAX_DEVICES];
++	int num_devs;
++	bool running;
++	u32 dev_id;
++	int er_base, er_max;
++	u16 seq;
++	struct list_head maps;
++
++	spinlock_t pkt_lock;
++	struct list_head packets;
++
++	struct work_struct connect_work;
++	struct work_struct process_work;
++};
++
++static struct mhi_sat sat = {
++	.lock = __MUTEX_INITIALIZER(sat.lock),
++	.maps = LIST_HEAD_INIT(sat.maps),
++	.pkt_lock = __SPIN_LOCK_UNLOCKED(sat.pkt_lock),
++	.packets = LIST_HEAD_INIT(sat.packets),
++};
++
++static void sat_set_tre(struct sat_tre *t, u64 ptr, u32 d0, u32 type)
++{
++	t->ptr = cpu_to_le64(ptr);
++	t->dword[0] = cpu_to_le32(d0);
++	t->dword[1] = cpu_to_le32(type << 16);
++}
++
++/* Called with sat.lock held */
++static int sat_send(u16 msg_id, u16 reply_seq, void *msg, int ntre)
++{
++	struct sat_header *hdr = msg;
++	int size = sizeof(*hdr) + ntre * sizeof(struct sat_tre);
++
++	if (!sat.rpdev)
++		return -ENOTCONN;
++
++	if (++sat.seq == SAT_RESERVED_SEQ)
++		sat.seq = 0;
++
++	hdr->major_ver = cpu_to_le16(SAT_MAJOR_VERSION);
++	hdr->minor_ver = cpu_to_le16(SAT_MINOR_VERSION);
++	hdr->msg_id = cpu_to_le16(msg_id);
++	hdr->seq = cpu_to_le16(sat.seq);
++	hdr->reply_seq = cpu_to_le16(reply_seq);
++	hdr->payload_size = cpu_to_le16(size - sizeof(*hdr));
++	hdr->dev_id = cpu_to_le32(sat.dev_id);
++	memset(hdr->reserved, 0, sizeof(hdr->reserved));
++
++	return rpmsg_send(sat.rpdev->ept, msg, size);
++}
++
++static struct sat_device *sat_find(int id, bool event)
++{
++	int i;
++
++	for (i = 0; i < sat.num_devs; i++) {
++		struct mhi_chan *chan = sat.devs[i].mhi_dev->dl_chan;
++
++		if ((event ? chan->er_index : chan->chan) == id)
++			return &sat.devs[i];
++	}
++
++	return NULL;
++}
++
++static void sat_unmap_all(void)
++{
++	struct sat_map *map, *tmp;
++
++	list_for_each_entry_safe(map, tmp, &sat.maps, node) {
++		dma_unmap_resource(sat.mhi_cntrl->cntrl_dev, map->iova, map->len,
++				   DMA_BIDIRECTIONAL, 0);
++		list_del(&map->node);
++		kfree(map);
++	}
++}
++
++static void sat_stop_all(void)
++{
++	int i;
++
++	for (i = 0; i < sat.num_devs; i++) {
++		if (sat.devs[i].started) {
++			mhi_unprepare_from_transfer(sat.devs[i].mhi_dev);
++			sat.devs[i].started = false;
++		}
++	}
++}
++
++/* Called with sat.lock held */
++static u32 sat_iommu_map(struct sat_tre *t, dma_addr_t *iova)
++{
++	struct device *dev = sat.mhi_cntrl->cntrl_dev;
++	struct sat_map *map;
++
++	map = kzalloc_obj(*map);
++	if (!map)
++		return SAT_CC_INVALID;
++
++	map->phys = SAT_TRE_PTR(t);
++	map->len = SAT_TRE_SIZE(t);
++	map->iova = dma_map_resource(dev, map->phys, map->len,
++				     DMA_BIDIRECTIONAL, 0);
++	if (dma_mapping_error(dev, map->iova)) {
++		kfree(map);
++		return SAT_CC_INVALID;
++	}
++
++	list_add_tail(&map->node, &sat.maps);
++	*iova = map->iova;
++	dev_dbg(&sat.rpdev->dev, "mapped %pa (%zu bytes) at %pad\n",
++		&map->phys, map->len, &map->iova);
++
++	return SAT_CC_SUCCESS;
++}
++
++/* Called with sat.lock held */
++static u32 sat_ctxt_update(struct sat_tre *t)
++{
++	struct mhi_controller *mhi_cntrl = sat.mhi_cntrl;
++	bool event = SAT_TRE_IS_EVENT_CTXT(t);
++	int id = SAT_TRE_ID(t);
++	struct sat_generic_ctxt ctxt = {
++		.type = cpu_to_le32(SAT_CTXT_TYPE_GENERIC),
++		.ctxt_base = cpu_to_le64(SAT_TRE_PTR(t)),
++		.ctxt_size = cpu_to_le64(SAT_TRE_SIZE(t)),
++	};
++	void *dst;
++
++	if (!sat_find(id, event))
++		return SAT_CC_INVALID;
++
++	if (event)
++		dst = &mhi_cntrl->mhi_ctxt->er_ctxt[id];
++	else
++		dst = &mhi_cntrl->mhi_ctxt->chan_ctxt[id];
++
++	memcpy(dst, &ctxt, sizeof(ctxt));
++	/* the modem reads the context when the channel starts */
++	wmb();
++
++	dev_dbg(&sat.rpdev->dev, "%s context %d at %#llx\n",
++		event ? "event" : "channel", id, SAT_TRE_PTR(t));
++
++	return SAT_CC_SUCCESS;
++}
++
++/* Called with sat.lock held */
++static u32 sat_chan_cmd(struct sat_tre *t, bool start)
++{
++	struct sat_device *sdev = sat_find(SAT_TRE_ID(t), false);
++	int ret;
++
++	if (!sdev)
++		return SAT_CC_INVALID;
++
++	if (start) {
++		if (sdev->started)
++			return SAT_CC_INVALID;
++		ret = mhi_prepare_for_transfer(sdev->mhi_dev);
++		if (ret) {
++			dev_err(&sat.rpdev->dev, "cannot start channel %d: %d\n",
++				SAT_TRE_ID(t), ret);
++			return SAT_CC_INVALID;
++		}
++		sdev->started = true;
++	} else if (sdev->started) {
++		mhi_unprepare_from_transfer(sdev->mhi_dev);
++		sdev->started = false;
++	}
++
++	dev_info(&sat.rpdev->dev, "%s channel %d\n", start ? "started" : "reset",
++		 SAT_TRE_ID(t));
++
++	return SAT_CC_SUCCESS;
++}
++
++/* Handle the commands of one message and answer with completion events */
++static void sat_process_cmds(struct sat_packet *pkt)
++{
++	struct sat_header *hdr = (void *)pkt->msg;
++	struct sat_tre *t = (void *)(hdr + 1);
++	int i, n = le16_to_cpu(hdr->payload_size) / sizeof(*t);
++
++	for (i = 0; i < n; i++, t++) {
++		dma_addr_t iova = 0;
++		u32 code;
++
++		switch (SAT_TRE_TYPE(t)) {
++		case SAT_PKT_IOMMU_MAP_CMD:
++			code = sat_iommu_map(t, &iova);
++			break;
++		case SAT_PKT_CTXT_UPDATE_CMD:
++			code = sat_ctxt_update(t);
++			break;
++		case SAT_PKT_START_CHAN_CMD:
++			code = sat_chan_cmd(t, true);
++			break;
++		case SAT_PKT_RESET_CHAN_CMD:
++			code = sat_chan_cmd(t, false);
++			break;
++		default:
++			dev_warn(&sat.rpdev->dev, "unknown command %#x\n",
++				 SAT_TRE_TYPE(t));
++			code = SAT_CC_INVALID;
++			break;
++		}
++
++		sat_set_tre(t, iova, code << 24, SAT_PKT_CMD_COMPLETION_EVENT);
++	}
++
++	/* the reply reuses the message */
++	sat_send(SAT_MSG_ID_EVT, le16_to_cpu(hdr->seq), hdr, n);
++}
++
++static void sat_process_work(struct work_struct *work)
++{
++	struct sat_packet *pkt, *tmp;
++	LIST_HEAD(head);
++
++	spin_lock_irq(&sat.pkt_lock);
++	list_splice_tail_init(&sat.packets, &head);
++	spin_unlock_irq(&sat.pkt_lock);
++
++	mutex_lock(&sat.lock);
++	list_for_each_entry_safe(pkt, tmp, &head, node) {
++		list_del(&pkt->node);
++		if (sat.running)
++			sat_process_cmds(pkt);
++		kfree(pkt);
++	}
++	mutex_unlock(&sat.lock);
++}
++
++/* Once the link and all channels are there, tell the ADSP about the modem */
++static void sat_connect_work(struct work_struct *work)
++{
++	struct {
++		struct sat_header hdr;
++		struct sat_tre tre[3];
++	} __packed msg = {};
++	struct pci_dev *pdev;
++	int num_er, ret;
++	u64 base;
++
++	mutex_lock(&sat.lock);
++	if (!sat.rpdev || sat.running || !sat.mhi_cntrl ||
++	    sat.num_devs != SAT_MAX_DEVICES)
++		goto out;
++
++	/* The ADSP reaches the MHI registers of the modem directly */
++	pdev = to_pci_dev(sat.mhi_cntrl->cntrl_dev);
++	base = pci_resource_start(pdev, 0);
++	num_er = sat.er_max - sat.er_base + 1;
++
++	sat_set_tre(&msg.tre[0], base, sat.er_base << 16 | (num_er & 0xffff),
++		    SAT_PKT_CFG_EVENT);
++	sat_set_tre(&msg.tre[1], 0, MHI_STATE_M0 << 24,
++		    SAT_PKT_STATE_CHANGE_EVENT);
++	sat_set_tre(&msg.tre[2], 0, MHI_EE_AMSS << 24, SAT_PKT_EE_EVENT);
++
++	ret = sat_send(SAT_MSG_ID_EVT, SAT_RESERVED_SEQ, &msg, 3);
++	if (ret) {
++		dev_err(&sat.rpdev->dev, "cannot send hello: %d\n", ret);
++		goto out;
++	}
++
++	sat.running = true;
++	dev_info(&sat.rpdev->dev,
++		 "ADSP connected to %s (device %#x, event rings %d-%d)\n",
++		 pci_name(pdev), sat.dev_id, sat.er_base, sat.er_max);
++out:
++	mutex_unlock(&sat.lock);
++}
++
++static int sat_rpmsg_cb(struct rpmsg_device *rpdev, void *data, int len,
++			void *priv, u32 src)
++{
++	struct sat_header *hdr = data;
++	struct sat_packet *pkt;
++	unsigned long flags;
++
++	if (rpdev != READ_ONCE(sat.rpdev))
++		return 0;
++
++	if (len < sizeof(*hdr) ||
++	    len != le16_to_cpu(hdr->payload_size) + sizeof(*hdr) ||
++	    le16_to_cpu(hdr->major_ver) != SAT_MAJOR_VERSION) {
++		dev_warn_ratelimited(&rpdev->dev, "invalid message\n");
++		return 0;
++	}
++
++	/* The ADSP answers our system error command; nothing waits for it */
++	if (le16_to_cpu(hdr->msg_id) != SAT_MSG_ID_CMD)
++		return 0;
++
++	pkt = kmalloc(struct_size(pkt, msg, len), GFP_ATOMIC);
++	if (!pkt)
++		return 0;
++
++	pkt->len = len;
++	memcpy(pkt->msg, data, len);
++
++	spin_lock_irqsave(&sat.pkt_lock, flags);
++	list_add_tail(&pkt->node, &sat.packets);
++	spin_unlock_irqrestore(&sat.pkt_lock, flags);
++
++	schedule_work(&sat.process_work);
++
++	return 0;
++}
++
++static int sat_rpmsg_probe(struct rpmsg_device *rpdev)
++{
++	const char *label;
++
++	/*
++	 * Only the ADSP edge ("lpass") drives modem channels here. Bind to the
++	 * others (the SLPI) too, but leave them alone.
++	 */
++	if (of_property_read_string(rpdev->dev.parent->of_node, "label", &label) ||
++	    strcmp(label, "lpass"))
++		return 0;
++
++	mutex_lock(&sat.lock);
++	sat.rpdev = rpdev;
++	mutex_unlock(&sat.lock);
++
++	schedule_work(&sat.connect_work);
++
++	return 0;
++}
++
++static void sat_rpmsg_remove(struct rpmsg_device *rpdev)
++{
++	struct sat_packet *pkt, *tmp;
++
++	if (rpdev != READ_ONCE(sat.rpdev))
++		return;
++
++	cancel_work_sync(&sat.connect_work);
++
++	mutex_lock(&sat.lock);
++	sat.running = false;
++	sat.rpdev = NULL;
++	if (sat.mhi_cntrl) {
++		sat_stop_all();
++		sat_unmap_all();
++	}
++	mutex_unlock(&sat.lock);
++
++	cancel_work_sync(&sat.process_work);
++	spin_lock_irq(&sat.pkt_lock);
++	list_for_each_entry_safe(pkt, tmp, &sat.packets, node) {
++		list_del(&pkt->node);
++		kfree(pkt);
++	}
++	spin_unlock_irq(&sat.pkt_lock);
++}
++
++static const struct rpmsg_device_id sat_rpmsg_ids[] = {
++	{ .name = "mhi_sat" },
++	{ }
++};
++MODULE_DEVICE_TABLE(rpmsg, sat_rpmsg_ids);
++
++static struct rpmsg_driver sat_rpmsg_driver = {
++	.id_table = sat_rpmsg_ids,
++	.probe = sat_rpmsg_probe,
++	.remove = sat_rpmsg_remove,
++	.callback = sat_rpmsg_cb,
++	.drv.name = "mhi_satellite",
++};
++
++/* Tell the ADSP that the modem went away; called with sat.lock held */
++static void sat_send_sys_err(void)
++{
++	struct {
++		struct sat_header hdr;
++		struct sat_tre tre;
++	} __packed msg = {};
++
++	if (!sat.running)
++		return;
++
++	sat_set_tre(&msg.tre, 0, 0, SAT_PKT_SYS_ERR_CMD);
++	if (sat_send(SAT_MSG_ID_CMD, SAT_RESERVED_SEQ, &msg, 1))
++		dev_warn(&sat.rpdev->dev, "cannot send system error\n");
++	sat.running = false;
++}
++
++static int sat_mhi_probe(struct mhi_device *mhi_dev,
++			 const struct mhi_device_id *id)
++{
++	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
++	struct pci_dev *pdev;
++	int er;
++
++	if (!dev_is_pci(mhi_cntrl->cntrl_dev) || !mhi_dev->dl_chan)
++		return -ENODEV;
++
++	pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
++	er = mhi_dev->dl_chan->er_index;
++
++	mutex_lock(&sat.lock);
++	if ((sat.mhi_cntrl && sat.mhi_cntrl != mhi_cntrl) ||
++	    sat.num_devs == SAT_MAX_DEVICES) {
++		mutex_unlock(&sat.lock);
++		return -EBUSY;
++	}
++
++	if (!sat.num_devs) {
++		sat.mhi_cntrl = mhi_cntrl;
++		sat.dev_id = SAT_DEVICE_ID(pdev->device, pci_domain_nr(pdev->bus),
++					   pdev->bus->number,
++					   PCI_SLOT(pdev->devfn));
++		sat.er_base = er;
++		sat.er_max = er;
++	}
++	sat.er_base = min(sat.er_base, er);
++	sat.er_max = max(sat.er_max, er);
++
++	sat.devs[sat.num_devs].mhi_dev = mhi_dev;
++	sat.devs[sat.num_devs].started = false;
++	sat.num_devs++;
++	mutex_unlock(&sat.lock);
++
++	schedule_work(&sat.connect_work);
++
++	return 0;
++}
++
++static void sat_mhi_remove(struct mhi_device *mhi_dev)
++{
++	int i;
++
++	cancel_work_sync(&sat.connect_work);
++
++	mutex_lock(&sat.lock);
++	sat_send_sys_err();
++	sat_stop_all();
++	sat_unmap_all();
++
++	for (i = 0; i < sat.num_devs; i++) {
++		if (sat.devs[i].mhi_dev == mhi_dev)
++			break;
++	}
++	if (i < sat.num_devs) {
++		sat.devs[i] = sat.devs[--sat.num_devs];
++		if (!sat.num_devs)
++			sat.mhi_cntrl = NULL;
++	}
++	mutex_unlock(&sat.lock);
++}
++
++static void sat_mhi_status(struct mhi_device *mhi_dev, enum mhi_callback cb)
++{
++	if (cb != MHI_CB_FATAL_ERROR && cb != MHI_CB_SYS_ERROR)
++		return;
++
++	/* The modem is gone: the ADSP has to drop its channels */
++	mutex_lock(&sat.lock);
++	sat_send_sys_err();
++	mutex_unlock(&sat.lock);
++}
++
++static const struct mhi_device_id sat_mhi_ids[] = {
++	{ .chan = "ADSP_0" },
++	{ .chan = "ADSP_1" },
++	{ .chan = "ADSP_2" },
++	{ .chan = "ADSP_3" },
++	{ }
++};
++MODULE_DEVICE_TABLE(mhi, sat_mhi_ids);
++
++static struct mhi_driver sat_mhi_driver = {
++	.id_table = sat_mhi_ids,
++	.probe = sat_mhi_probe,
++	.remove = sat_mhi_remove,
++	.status_cb = sat_mhi_status,
++	.driver.name = "mhi_satellite",
++};
++
++static int __init sat_init(void)
++{
++	int ret;
++
++	INIT_WORK(&sat.connect_work, sat_connect_work);
++	INIT_WORK(&sat.process_work, sat_process_work);
++
++	ret = register_rpmsg_driver(&sat_rpmsg_driver);
++	if (ret)
++		return ret;
++
++	ret = mhi_driver_register(&sat_mhi_driver);
++	if (ret)
++		unregister_rpmsg_driver(&sat_rpmsg_driver);
++
++	return ret;
++}
++module_init(sat_init);
++
++static void __exit sat_exit(void)
++{
++	mhi_driver_unregister(&sat_mhi_driver);
++	unregister_rpmsg_driver(&sat_rpmsg_driver);
++}
++module_exit(sat_exit);
++
++MODULE_DESCRIPTION("MHI satellite: channels of a PCIe modem driven by the ADSP");
++MODULE_LICENSE("GPL");

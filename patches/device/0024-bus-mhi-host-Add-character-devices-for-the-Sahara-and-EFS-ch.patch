@@ -1,0 +1,507 @@
+From c286a5e9c3ec886717429db539d77c09d3845d24 Mon Sep 17 00:00:00 2001
+From: pmaports <pmaports@localhost>
+Date: Fri, 4 Dec 2026 13:20:10 +0500
+Subject: [PATCH] bus: mhi: host: Add character devices for the Sahara and EFS
+ channels
+
+A modem without flash asks for its images on the SAHARA channel and stores
+its settings through the EFS channel. Both need a program in userspace, as
+the settings belong to one phone and the images come from its partitions.
+Expose the channels as /dev/mhi_sahara and /dev/mhi_efs.
+
+Taken from https://github.com/miercolesvd/nura-mi10-umi-port (commit
+0b3c6595dced), a port for the Xiaomi Mi 10.
+[munch: do not free a receive buffer twice if it can not be queued again,
+ do not use the MHI device in poll() after its removal, move the driver to
+ clients]
+---
+ drivers/bus/mhi/host/clients/Kconfig          |  11 +
+ drivers/bus/mhi/host/clients/Makefile         |   1 +
+ .../bus/mhi/host/clients/mhi_sahara_cdev.c    | 451 ++++++++++++++++++
+ 3 files changed, 463 insertions(+)
+ create mode 100644 drivers/bus/mhi/host/clients/mhi_sahara_cdev.c
+
+diff --git a/drivers/bus/mhi/host/clients/Kconfig b/drivers/bus/mhi/host/clients/Kconfig
+index 8bb5715e61d0d6..c2130cdb1eb6f1 100644
+--- a/drivers/bus/mhi/host/clients/Kconfig
++++ b/drivers/bus/mhi/host/clients/Kconfig
+@@ -15,3 +15,14 @@ config MHI_BUS_LOOPBACK
+ 
+ 	  To compile this driver as a module, choose M here. The module
+ 	  will be called mhi_loopback.
++
++config MHI_SAHARA_CDEV
++	tristate "Character devices for MHI Sahara and EFS channels"
++	depends on MHI_BUS
++	help
++	  Expose the SAHARA and EFS channels of a modem without flash, such
++	  as the SDX55M of some phones, as /dev/mhi_sahara and /dev/mhi_efs.
++	  Userspace needs them to load the modem and to store its settings.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called mhi_sahara_cdev.
+diff --git a/drivers/bus/mhi/host/clients/Makefile b/drivers/bus/mhi/host/clients/Makefile
+index 3811b6928f42b3..bf95ee3602daa6 100644
+--- a/drivers/bus/mhi/host/clients/Makefile
++++ b/drivers/bus/mhi/host/clients/Makefile
+@@ -1,2 +1,3 @@
+ obj-$(CONFIG_MHI_BUS_LOOPBACK) += mhi_loopback.o
+ mhi_loopback-y += loopback.o
++obj-$(CONFIG_MHI_SAHARA_CDEV) += mhi_sahara_cdev.o
+diff --git a/drivers/bus/mhi/host/clients/mhi_sahara_cdev.c b/drivers/bus/mhi/host/clients/mhi_sahara_cdev.c
+new file mode 100644
+index 00000000000000..c4da4a5a81b9b3
+--- /dev/null
++++ b/drivers/bus/mhi/host/clients/mhi_sahara_cdev.c
+@@ -0,0 +1,451 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Character devices for the SAHARA and EFS channels of a modem without flash
++ *
++ * The secondary boot loader of the modem asks for all other images over the
++ * SAHARA channel. Once it runs, the modem sends its NV file system to the host
++ * over the EFS channel. Userspace speaks the protocol on both.
++ *
++ * A read returns data of at most one transfer. A write is one transfer: the
++ * boot loader only looks at an answer once it has seen its end, so all parts
++ * of a write have to fit into the ring at the same time.
++ */
++
++#include <linux/atomic.h>
++#include <linux/ctype.h>
++#include <linux/kernel.h>
++#include <linux/kref.h>
++#include <linux/mhi.h>
++#include <linux/miscdevice.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/poll.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#define MHI_CDEV_RX_ALLOC	SZ_32K
++#define MHI_CDEV_RX_BUFS	16
++#define MHI_CDEV_TRE_MAX	SZ_32K
++#define MHI_CDEV_WRITE_MAX	SZ_1M
++
++struct mhi_cdev_buf {
++	struct list_head node;
++	size_t len;
++	size_t off;
++	u8 data[];
++};
++
++#define MHI_CDEV_RX_SIZE	(MHI_CDEV_RX_ALLOC - offsetof(struct mhi_cdev_buf, data))
++
++struct mhi_cdev {
++	struct mhi_device *mdev;
++	struct miscdevice misc;
++	char name[sizeof("mhi_") + MHI_NAME_SIZE];
++	struct kref ref;
++	struct mutex lock;		/* serializes open, release, write and remove */
++	struct mutex read_lock;		/* serializes readers */
++	spinlock_t rx_lock;		/* protects rx_done */
++	struct list_head rx_done;
++	wait_queue_head_t rx_wq;
++	wait_queue_head_t tx_wq;
++	atomic_t tx_free;		/* free elements of the uplink ring */
++	bool open;
++	bool stopped;			/* the channels do not run */
++	bool gone;			/* the MHI device was removed */
++};
++
++static void mhi_cdev_free(struct kref *ref)
++{
++	struct mhi_cdev *cdev = container_of(ref, struct mhi_cdev, ref);
++	struct mhi_cdev_buf *buf, *tmp;
++
++	list_for_each_entry_safe(buf, tmp, &cdev->rx_done, node)
++		kfree(buf);
++	kfree(cdev);
++}
++
++static int mhi_cdev_queue_rx(struct mhi_cdev *cdev, struct mhi_cdev_buf *buf)
++{
++	buf->len = 0;
++	buf->off = 0;
++
++	return mhi_queue_buf(cdev->mdev, DMA_FROM_DEVICE, buf->data,
++			     MHI_CDEV_RX_SIZE, MHI_EOT);
++}
++
++/* Give a buffer that was read back to the device */
++static void mhi_cdev_recycle(struct mhi_cdev *cdev, struct mhi_cdev_buf *buf)
++{
++	if (READ_ONCE(cdev->stopped) || mhi_cdev_queue_rx(cdev, buf))
++		kfree(buf);
++}
++
++static void mhi_cdev_dl_cb(struct mhi_device *mdev, struct mhi_result *res)
++{
++	struct mhi_cdev *cdev = dev_get_drvdata(&mdev->dev);
++	struct mhi_cdev_buf *buf = container_of(res->buf_addr,
++						struct mhi_cdev_buf, data);
++	unsigned long flags;
++
++	/* After -EOVERFLOW the transfer goes on in the next buffer */
++	if (res->transaction_status && res->transaction_status != -EOVERFLOW) {
++		kfree(buf);
++		if (res->transaction_status == -ENOTCONN)
++			WRITE_ONCE(cdev->stopped, true);
++		wake_up_interruptible(&cdev->rx_wq);
++		return;
++	}
++	buf->len = res->bytes_xferd;
++	buf->off = 0;
++	spin_lock_irqsave(&cdev->rx_lock, flags);
++	list_add_tail(&buf->node, &cdev->rx_done);
++	spin_unlock_irqrestore(&cdev->rx_lock, flags);
++	wake_up_interruptible(&cdev->rx_wq);
++}
++
++static void mhi_cdev_ul_cb(struct mhi_device *mdev, struct mhi_result *res)
++{
++	struct mhi_cdev *cdev = dev_get_drvdata(&mdev->dev);
++
++	kfree(res->buf_addr);
++	atomic_inc(&cdev->tx_free);
++	if (res->transaction_status == -ENOTCONN)
++		WRITE_ONCE(cdev->stopped, true);
++	wake_up_interruptible(&cdev->tx_wq);
++}
++
++static int mhi_cdev_open(struct inode *inode, struct file *file)
++{
++	struct mhi_cdev *cdev = container_of(file->private_data,
++					     struct mhi_cdev, misc);
++	struct mhi_cdev_buf *buf;
++	int ret, i, n;
++
++	mutex_lock(&cdev->lock);
++	if (cdev->gone) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	if (cdev->open) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	ret = mhi_prepare_for_transfer(cdev->mdev);
++	if (ret)
++		goto unlock;
++	WRITE_ONCE(cdev->stopped, false);
++	atomic_set(&cdev->tx_free,
++		   mhi_get_free_desc_count(cdev->mdev, DMA_TO_DEVICE));
++
++	n = min(mhi_get_free_desc_count(cdev->mdev, DMA_FROM_DEVICE),
++		MHI_CDEV_RX_BUFS);
++	for (i = 0; i < n; i++) {
++		buf = kmalloc(MHI_CDEV_RX_ALLOC, GFP_KERNEL);
++		if (!buf) {
++			ret = -ENOMEM;
++			break;
++		}
++		ret = mhi_cdev_queue_rx(cdev, buf);
++		if (ret) {
++			kfree(buf);
++			break;
++		}
++	}
++	if (!i) {
++		mhi_unprepare_from_transfer(cdev->mdev);
++		WRITE_ONCE(cdev->stopped, true);
++		ret = ret ?: -ENOSPC;
++		goto unlock;
++	}
++
++	ret = 0;
++	cdev->open = true;
++	kref_get(&cdev->ref);
++	file->private_data = cdev;
++	stream_open(inode, file);
++unlock:
++	mutex_unlock(&cdev->lock);
++	return ret;
++}
++
++static int mhi_cdev_release(struct inode *inode, struct file *file)
++{
++	struct mhi_cdev *cdev = file->private_data;
++	struct mhi_cdev_buf *buf, *tmp;
++	LIST_HEAD(done);
++
++	mutex_lock(&cdev->lock);
++	/* Before the removal, the MHI core has already reset the channels */
++	if (!cdev->gone)
++		mhi_unprepare_from_transfer(cdev->mdev);
++	WRITE_ONCE(cdev->stopped, true);
++	cdev->open = false;
++	spin_lock_irq(&cdev->rx_lock);
++	list_splice_init(&cdev->rx_done, &done);
++	spin_unlock_irq(&cdev->rx_lock);
++	mutex_unlock(&cdev->lock);
++
++	list_for_each_entry_safe(buf, tmp, &done, node)
++		kfree(buf);
++	kref_put(&cdev->ref, mhi_cdev_free);
++	return 0;
++}
++
++static bool mhi_cdev_rx_ready(struct mhi_cdev *cdev)
++{
++	return !list_empty(&cdev->rx_done) || READ_ONCE(cdev->stopped);
++}
++
++static ssize_t mhi_cdev_read(struct file *file, char __user *ubuf,
++			     size_t count, loff_t *ppos)
++{
++	struct mhi_cdev *cdev = file->private_data;
++	struct mhi_cdev_buf *buf;
++	ssize_t ret;
++	size_t n;
++
++	if (!count)
++		return 0;
++
++	mutex_lock(&cdev->read_lock);
++	for (;;) {
++		spin_lock_irq(&cdev->rx_lock);
++		buf = list_first_entry_or_null(&cdev->rx_done,
++					       struct mhi_cdev_buf, node);
++		if (buf && buf->off == buf->len) {
++			/* An empty transfer */
++			list_del(&buf->node);
++			spin_unlock_irq(&cdev->rx_lock);
++			mhi_cdev_recycle(cdev, buf);
++			continue;
++		}
++		spin_unlock_irq(&cdev->rx_lock);
++		if (buf)
++			break;
++		if (READ_ONCE(cdev->stopped)) {
++			ret = READ_ONCE(cdev->gone) ? -ENODEV : -EPIPE;
++			goto out;
++		}
++		if (file->f_flags & O_NONBLOCK) {
++			ret = -EAGAIN;
++			goto out;
++		}
++		ret = wait_event_interruptible(cdev->rx_wq,
++					       mhi_cdev_rx_ready(cdev));
++		if (ret)
++			goto out;
++	}
++
++	n = min(count, buf->len - buf->off);
++	if (copy_to_user(ubuf, buf->data + buf->off, n)) {
++		ret = -EFAULT;
++		goto out;
++	}
++	buf->off += n;
++	if (buf->off == buf->len) {
++		spin_lock_irq(&cdev->rx_lock);
++		list_del(&buf->node);
++		spin_unlock_irq(&cdev->rx_lock);
++		mhi_cdev_recycle(cdev, buf);
++	}
++	ret = n;
++out:
++	mutex_unlock(&cdev->read_lock);
++	return ret;
++}
++
++static bool mhi_cdev_tx_ready(struct mhi_cdev *cdev, unsigned int pieces)
++{
++	return READ_ONCE(cdev->stopped) ||
++	       atomic_read(&cdev->tx_free) >= pieces;
++}
++
++static ssize_t mhi_cdev_write(struct file *file, const char __user *ubuf,
++			      size_t count, loff_t *ppos)
++{
++	struct mhi_cdev *cdev = file->private_data;
++	unsigned int pieces, i, queued = 0;
++	void **piece;
++	size_t off = 0;
++	ssize_t ret;
++
++	if (!count)
++		return 0;
++	count = min_t(size_t, count, MHI_CDEV_WRITE_MAX);
++	pieces = DIV_ROUND_UP(count, MHI_CDEV_TRE_MAX);
++
++	piece = kcalloc(pieces, sizeof(*piece), GFP_KERNEL);
++	if (!piece)
++		return -ENOMEM;
++	/* Copy everything first, a half-queued chain can not be taken back */
++	for (i = 0; i < pieces; i++) {
++		size_t len = min_t(size_t, count - off, MHI_CDEV_TRE_MAX);
++
++		piece[i] = kmalloc(len, GFP_KERNEL);
++		if (!piece[i]) {
++			ret = -ENOMEM;
++			goto free;
++		}
++		if (copy_from_user(piece[i], ubuf + off, len)) {
++			ret = -EFAULT;
++			goto free;
++		}
++		off += len;
++	}
++
++	mutex_lock(&cdev->lock);
++	if (READ_ONCE(cdev->stopped)) {
++		ret = READ_ONCE(cdev->gone) ? -ENODEV : -EPIPE;
++		goto unlock;
++	}
++	if (!mhi_cdev_tx_ready(cdev, pieces)) {
++		if (file->f_flags & O_NONBLOCK) {
++			ret = -EAGAIN;
++			goto unlock;
++		}
++		ret = wait_event_interruptible(cdev->tx_wq,
++					       mhi_cdev_tx_ready(cdev, pieces));
++		if (ret)
++			goto unlock;
++		if (READ_ONCE(cdev->stopped)) {
++			ret = READ_ONCE(cdev->gone) ? -ENODEV : -EPIPE;
++			goto unlock;
++		}
++	}
++
++	for (off = 0, i = 0; i < pieces; i++) {
++		size_t len = min_t(size_t, count - off, MHI_CDEV_TRE_MAX);
++
++		atomic_dec(&cdev->tx_free);
++		ret = mhi_queue_buf(cdev->mdev, DMA_TO_DEVICE, piece[i], len,
++				    i == pieces - 1 ? MHI_EOT : MHI_CHAIN);
++		if (ret) {
++			atomic_inc(&cdev->tx_free);
++			dev_err(&cdev->mdev->dev, "queueing TRE %u/%u failed: %zd\n",
++				i + 1, pieces, ret);
++			break;
++		}
++		/* Now it belongs to mhi_cdev_ul_cb() */
++		piece[i] = NULL;
++		queued++;
++		off += len;
++	}
++	ret = queued == pieces ? count : -EIO;
++unlock:
++	mutex_unlock(&cdev->lock);
++free:
++	for (i = 0; i < pieces; i++)
++		kfree(piece[i]);
++	kfree(piece);
++	return ret;
++}
++
++static __poll_t mhi_cdev_poll(struct file *file, poll_table *wait)
++{
++	struct mhi_cdev *cdev = file->private_data;
++	__poll_t mask = 0;
++
++	poll_wait(file, &cdev->rx_wq, wait);
++	poll_wait(file, &cdev->tx_wq, wait);
++	if (!list_empty(&cdev->rx_done))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	if (READ_ONCE(cdev->stopped))
++		return mask | EPOLLHUP | EPOLLERR;
++	if (atomic_read(&cdev->tx_free) > 0)
++		mask |= EPOLLOUT | EPOLLWRNORM;
++	return mask;
++}
++
++static const struct file_operations mhi_cdev_fops = {
++	.owner = THIS_MODULE,
++	.open = mhi_cdev_open,
++	.release = mhi_cdev_release,
++	.read = mhi_cdev_read,
++	.write = mhi_cdev_write,
++	.poll = mhi_cdev_poll,
++};
++
++static int mhi_cdev_probe(struct mhi_device *mdev,
++			  const struct mhi_device_id *id)
++{
++	struct mhi_cdev *cdev;
++	char *p;
++	int ret;
++
++	cdev = kzalloc_obj(*cdev);
++	if (!cdev)
++		return -ENOMEM;
++
++	kref_init(&cdev->ref);
++	mutex_init(&cdev->lock);
++	mutex_init(&cdev->read_lock);
++	spin_lock_init(&cdev->rx_lock);
++	INIT_LIST_HEAD(&cdev->rx_done);
++	init_waitqueue_head(&cdev->rx_wq);
++	init_waitqueue_head(&cdev->tx_wq);
++	cdev->mdev = mdev;
++	cdev->stopped = true;
++	snprintf(cdev->name, sizeof(cdev->name), "mhi_%s", id->chan);
++	for (p = cdev->name; *p; p++)
++		*p = tolower(*p);
++
++	cdev->misc.minor = MISC_DYNAMIC_MINOR;
++	cdev->misc.name = cdev->name;
++	cdev->misc.fops = &mhi_cdev_fops;
++	cdev->misc.mode = 0600;
++	dev_set_drvdata(&mdev->dev, cdev);
++
++	ret = misc_register(&cdev->misc);
++	if (ret) {
++		dev_err(&mdev->dev, "cannot register /dev/%s: %d\n", cdev->name, ret);
++		kfree(cdev);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void mhi_cdev_remove(struct mhi_device *mdev)
++{
++	struct mhi_cdev *cdev = dev_get_drvdata(&mdev->dev);
++
++	WRITE_ONCE(cdev->gone, true);
++	WRITE_ONCE(cdev->stopped, true);
++	wake_up_all(&cdev->rx_wq);
++	wake_up_all(&cdev->tx_wq);
++	misc_deregister(&cdev->misc);
++
++	/* Wait for the readers and writers, they use the MHI device */
++	mutex_lock(&cdev->lock);
++	mutex_lock(&cdev->read_lock);
++	mutex_unlock(&cdev->read_lock);
++	mutex_unlock(&cdev->lock);
++
++	kref_put(&cdev->ref, mhi_cdev_free);
++}
++
++static const struct mhi_device_id mhi_cdev_ids[] = {
++	{ .chan = "SAHARA" },
++	{ .chan = "EFS" },
++	{ }
++};
++MODULE_DEVICE_TABLE(mhi, mhi_cdev_ids);
++
++static struct mhi_driver mhi_cdev_driver = {
++	.id_table = mhi_cdev_ids,
++	.probe = mhi_cdev_probe,
++	.remove = mhi_cdev_remove,
++	.ul_xfer_cb = mhi_cdev_ul_cb,
++	.dl_xfer_cb = mhi_cdev_dl_cb,
++	.driver = {
++		.name = "mhi_sahara_cdev",
++	},
++};
++module_mhi_driver(mhi_cdev_driver);
++
++MODULE_DESCRIPTION("Character devices for MHI Sahara and EFS channels");
++MODULE_LICENSE("GPL");

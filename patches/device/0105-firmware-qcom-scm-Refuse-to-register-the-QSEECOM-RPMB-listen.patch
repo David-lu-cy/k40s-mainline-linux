@@ -1,0 +1,62 @@
+From b51d621f3f63a841b768b5470b5ab64e561cd246 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 17:39:28 +0500
+Subject: [PATCH] firmware: qcom: scm: Refuse to register the QSEECOM RPMB
+ listener
+
+Secure applications write to the RPMB through the listener 0x2000, and the
+keys of the installed Android may be kept there. Refuse to register that
+listener, so that nothing but Android writes to it. The file services keep
+their data in a directory of their own and may register.
+
+While at it, warn about every request for a listener that is not
+registered, rate limited, not only about the first one.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/firmware/qcom/qcom_scm.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index ed685ba3397cd3..30b32919d94f98 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2047,6 +2047,8 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+ 	return 0;
+ }
+ 
++#define QSEECOM_LISTENER_RPMB			0x2000
++
+ /* Registered listener services, protected by qcom_scm_qseecom_call_lock. */
+ static LIST_HEAD(qcom_scm_qseecom_listeners);
+ 
+@@ -2171,9 +2173,9 @@ static int qcom_scm_qseecom_service_listeners(struct qcom_scm_qseecom_resp *res)
+ 		if (listener) {
+ 			status = listener->service(listener);
+ 		} else {
+-			dev_warn_once(__scm->dev,
+-				      "qseecom: no listener %u registered, failing the request\n",
+-				      id);
++			dev_warn_ratelimited(__scm->dev,
++					     "qseecom: no listener %u registered, failing the request\n",
++					     id);
+ 			status = QSEECOM_LISTENER_FAILURE;
+ 		}
+ 
+@@ -2267,6 +2269,16 @@ int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listene
+ 	if (!listener->service || !listener->sb || !listener->sb_len)
+ 		return -EINVAL;
+ 
++	/*
++	 * Secure applications write to RPMB through this listener, and the keys
++	 * of the installed Android may be there.
++	 */
++	if (listener->id == QSEECOM_LISTENER_RPMB) {
++		dev_warn(__scm->dev, "qseecom: refused to register listener %u\n",
++			 listener->id);
++		return -EPERM;
++	}
++
+ 	sb_phys = qcom_tzmem_to_phys(listener->sb);
+ 	if (!sb_phys)
+ 		return -EINVAL;

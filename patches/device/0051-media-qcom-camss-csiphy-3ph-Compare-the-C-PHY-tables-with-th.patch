@@ -1,0 +1,42 @@
+From 29b2d85fc537dae9beaa4c625f8a87d739876a59 Mon Sep 17 00:00:00 2001
+From: olzhas0986 <kdiroljas@gmail.com>
+Date: Fri, 4 Dec 2026 16:39:13 +0500
+Subject: [PATCH] media: qcom: camss: csiphy-3ph: Compare the C-PHY tables with
+ the symbol rate
+
+The tables are sorted by the symbol rate, but they were compared with the
+link frequency, which is half of it, so the settings for a slower link were
+used.
+
+If no entry was fast enough, the index ended behind the table, while the
+comment says that the last entry is used.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index 2bd658ff7553be..fe8c9503097e77 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -1443,7 +1443,7 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
+  * csiphy_cphy_data_rate_config - Apply data-rate specific C-PHY overrides
+  *
+  * Applied on top of the base lane_regs. Selects the first table entry whose
+- * bandwidth >= the data rate derived from @link_freq (highest entry if none
++ * bandwidth >= the symbol rate, which is twice @link_freq (highest entry if none
+  * qualifies, default entry if @link_freq is unknown) and writes its overrides.
+  */
+ static void csiphy_cphy_data_rate_config(struct csiphy_device *csiphy,
+@@ -1464,8 +1464,8 @@ static void csiphy_cphy_data_rate_config(struct csiphy_device *csiphy,
+ 		idx = CSIPHY_CPHY_DATA_RATE_DEFAULT_IDX;
+ 	} else {
+ 		/* First entry that satisfies the rate, else the highest. */
+-		for (idx = 0; idx < num_settings; idx++) {
+-			if (settings[idx].bandwidth >= link_freq)
++		for (idx = 0; idx < num_settings - 1; idx++) {
++			if (settings[idx].bandwidth >= 2 * link_freq)
+ 				break;
+ 		}
+ 	}
